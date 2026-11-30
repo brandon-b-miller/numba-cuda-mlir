@@ -140,7 +140,17 @@ cmake --build "$(cmake_path "${LLVM_BUILD}")" --target install-distribution-stri
 
 echo "=== Modern LLVM installed to ${LLVM_INSTALL} ==="
 echo "  MLIR_DIR=${LLVM_INSTALL}/lib/cmake/mlir"
-ls -lh "${LLVM_INSTALL}/python_packages/numba_cuda_mlir_mlir/numba_cuda_mlir/_mlir/_mlir_libs/"*MLIRPythonCAPI*
+mlir_libs="${LLVM_INSTALL}/python_packages/numba_cuda_mlir_mlir/numba_cuda_mlir/_mlir/_mlir_libs"
+ls -lh "${mlir_libs}/"*MLIRPythonCAPI*
+
+# Exactly one aggregate must ship. A second one carries its own copy of every
+# dialect, and the duplicate TypeIDs abort the first Context that is created.
+capi_count="$(find "${mlir_libs}" -maxdepth 1 -name '*MLIRPythonCAPI*' \
+    \( -name '*.so' -o -name '*.dll' -o -name '*.dylib' \) | wc -l)"
+if [[ "${capi_count}" -ne 1 ]]; then
+    echo "ERROR: expected exactly 1 MLIRPythonCAPI library in ${mlir_libs}, found ${capi_count}" >&2
+    exit 1
+fi
 
 echo "=== sccache stats ==="
 sccache --show-stats

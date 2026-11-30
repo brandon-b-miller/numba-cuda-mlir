@@ -126,6 +126,26 @@ add_mlir_public_c_api_library(NumbaCudaMlirCAPIRegistration
 # Python package
 ################################################################################
 
+# mlir/python/CMakeLists.txt builds MLIRPythonModules and its MLIRPythonCAPI
+# aggregate from MLIR_BINDINGS_PYTHON_INSTALL_PREFIX, the same cache variable
+# this package uses, so upstream's package lands in our _mlir_libs. Its
+# aggregate carries every dialect, ours carries the subset in Registration.cpp,
+# and two AffineDialect TypeIDs in one process abort the first Context with
+# "Trying to register different dialects for the same namespace: affine".
+#
+# Only the declare_mlir_python_sources targets from that directory are wanted
+# here (MLIRPythonSources.*, consumed below). Drop the built artifacts.
+foreach(_ncm_upstream_target MLIRPythonModules MLIRPythonCAPI)
+  if(NOT TARGET ${_ncm_upstream_target})
+    message(FATAL_ERROR
+      "Expected upstream target ${_ncm_upstream_target} to exist by the time "
+      "cext/mlir-python is configured. If MLIR stopped defining it, or this "
+      "directory is now configured first, the duplicate-dialect abort this "
+      "guard prevents will come back silently.")
+  endif()
+  set_target_properties(${_ncm_upstream_target} PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endforeach()
+
 declare_mlir_python_sources(NumbaCudaMlirPythonSources)
 
 declare_mlir_python_extension(NumbaCudaMlirPythonSources.SiteInitialize
