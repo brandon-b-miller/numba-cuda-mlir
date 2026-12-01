@@ -64,8 +64,6 @@ PyTypeObject* g_numpy_integer_type;
 
 constexpr uint8_t BYTE_BITWIDTH = 8;
 
-constexpr const char* ERROR_CODE_GLOBAL_NAME = "__numba_cuda_mlir_error_code";
-
 void* allocate_aligned_storage(size_t alignment, size_t size) {
 #ifdef _WIN32
     return _aligned_malloc(size, alignment);
@@ -176,65 +174,35 @@ Status raise_kernel_error(int32_t code) {
     }
 }
 
+// Reads and clears the device-side error code a debug kernel writes on a failed
+// assertion, bounds check or division by zero.
+//
+// The readback lives in numba_cuda_mlir.descriptor, against cuda-bindings: it
+// is a module-global lookup and two four-byte copies, which is not this
+// extension's business to do against its own driver bindings. Only debug
+// kernels reach it, and it has to synchronize regardless, so the call into
+// Python costs nothing that matters here.
 Status check_kernel_error_code(const CudaLibrary& lib) {
-    // Get error global from module
-    CUmodule mod;
-    CUresult err_res = g_cuLibraryGetModule(&mod, lib.get());
-    if (err_res != CUDA_SUCCESS)
-        return OK;
-
-    CUdeviceptr error_ptr;
-    size_t error_size;
-    err_res = g_cuModuleGetGlobal(&error_ptr, &error_size, mod, ERROR_CODE_GLOBAL_NAME);
-    if (err_res != CUDA_SUCCESS || error_size < sizeof(int32_t))
-        return OK;
-
-    // Ensure we're in the correct context
-    CUcontext current_ctx;
-    err_res = g_cuCtxGetCurrent(&current_ctx);
-    if (err_res != CUDA_SUCCESS)
-        return OK;
-
-    CUcontext lib_ctx = lib.context();
-    bool need_ctx_switch = (current_ctx != lib_ctx);
-    CUcontext old_ctx = nullptr;
-
-    if (need_ctx_switch) {
-        err_res = g_cuCtxPushCurrent(lib_ctx);
-        if (err_res != CUDA_SUCCESS)
-            return OK;
+    static PyObject* read_error_code = nullptr;
+    if (!read_error_code) {
+        // descriptor imports this extension, so this cannot be resolved at
+        // module init.
+        PyPtr descriptor = steal(PyImport_ImportModule("numba_cuda_mlir.descriptor"));
+        if (!descriptor) return ErrorRaised;
+        read_error_code = PyObject_GetAttrString(descriptor.get(), "_read_kernel_error_code");
+        if (!read_error_code) return ErrorRaised;
     }
 
-    // Synchronize to ensure kernel has completed
-    err_res = g_cuCtxSynchronize();
-    if (err_res != CUDA_SUCCESS) {
-        if (need_ctx_switch) g_cuCtxPopCurrent(&old_ctx);
-        return raise(PyExc_RuntimeError, "Failed to synchronize CUDA context: %s",
-                     get_cuda_error(err_res));
-    }
+    PyPtr handle = steal(PyLong_FromVoidPtr(static_cast<void*>(lib.get())));
+    if (!handle) return ErrorRaised;
+    PyPtr code = steal(PyObject_CallOneArg(read_error_code, handle.get()));
+    if (!code) return ErrorRaised;
+    if (code.get() == Py_None) return OK;
 
-    // Read error code from device
-    int32_t error_code = 0;
-    err_res = g_cuMemcpyDtoH(&error_code, error_ptr, sizeof(int32_t));
-
-    if (need_ctx_switch) {
-        g_cuCtxPopCurrent(&old_ctx);
-    }
-
-    if (err_res != CUDA_SUCCESS)
-        return OK;
-
-    if (error_code != 0) {
-        // Reset error code for next launch
-        if (need_ctx_switch)
-            g_cuCtxPushCurrent(lib_ctx);
-        int32_t zero = 0;
-        g_cuMemcpyHtoD(error_ptr, &zero, sizeof(int32_t));
-        if (need_ctx_switch)
-            g_cuCtxPopCurrent(&old_ctx);
+    int32_t error_code = static_cast<int32_t>(pylong_as<int>(code.get()));
+    if (PyErr_Occurred()) return ErrorRaised;
+    if (error_code != 0)
         return raise_kernel_error(error_code);
-    }
-
     return OK;
 }
 

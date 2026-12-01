@@ -28,7 +28,6 @@ typedef unsigned long long cuuint64_t;
 /* ---- opaque handles ---------------------------------------------------- */
 
 typedef struct CUctx_st*  CUcontext;
-typedef struct CUmod_st*  CUmodule;
 typedef struct CUfunc_st* CUfunction;
 typedef struct CUstream_st* CUstream;
 typedef struct CUlib_st*  CUlibrary;
@@ -131,8 +130,6 @@ CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
     void *libraryOptions, void *libraryOptionValues, unsigned int numLibraryOptions);
 CUresult cuLibraryUnload(CUlibrary library);
 CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library, const char *name);
-CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library);
-CUresult cuModuleGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod, const char *name);
 CUresult cuGetErrorString(CUresult error, const char **pStr);
 CUresult cuGetErrorName(CUresult error, const char **pStr);
 CUresult cuLaunchKernel(CUfunction f,

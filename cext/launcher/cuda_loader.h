@@ -18,8 +18,6 @@ Status ensure_cuda_available();
     X(cuLibraryLoadData, 12000) \
     X(cuLibraryUnload, 12000) \
     X(cuLibraryGetKernel, 12000) \
-    X(cuLibraryGetModule, 12000) \
-    X(cuModuleGetGlobal, 3020) \
     X(cuGetErrorString, 6000) \
     X(cuGetErrorName, 6000) \
     X(cuLaunchKernel, 7000) \

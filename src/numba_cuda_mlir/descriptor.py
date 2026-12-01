@@ -183,6 +183,42 @@ class _ModuleCallbackRef:
         self._object_code = None
 
 
+#: Device-side global a debug kernel writes when an assertion, bounds check or
+#: division by zero fires. Absent from any kernel that cannot raise.
+_ERROR_CODE_GLOBAL_NAME = b"__numba_cuda_mlir_error_code"
+_ERROR_CODE_NBYTES = 4
+
+
+def _read_kernel_error_code(library_handle):
+    """Read and clear a debug kernel's error code. Returns None when it has none.
+
+    The launcher calls this after each launch of a debug kernel, which is the
+    one point that has to synchronize, so the kernel has finished writing
+    before the code is read.
+    """
+    from cuda.bindings import driver
+
+    err, module = driver.cuLibraryGetModule(driver.CUlibrary(library_handle))
+    if err != driver.CUresult.CUDA_SUCCESS:
+        return None
+    err, ptr, size = driver.cuModuleGetGlobal(module, _ERROR_CODE_GLOBAL_NAME)
+    if err != driver.CUresult.CUDA_SUCCESS or size < _ERROR_CODE_NBYTES:
+        return None
+
+    (err,) = driver.cuCtxSynchronize()
+    if err != driver.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"Failed to synchronize after a debug kernel launch: {err}")
+
+    code = np.zeros(1, dtype=np.int32)
+    (err,) = driver.cuMemcpyDtoH(code.ctypes.data, ptr, _ERROR_CODE_NBYTES)
+    if err != driver.CUresult.CUDA_SUCCESS:
+        return None
+    if code[0] != 0:
+        # Cleared so the next launch of this kernel starts from zero.
+        driver.cuMemcpyHtoD(ptr, np.zeros(1, dtype=np.int32).ctypes.data, _ERROR_CODE_NBYTES)
+    return int(code[0])
+
+
 def _run_teardown_callback(cb, object_code):
     try:
         cb(object_code)
