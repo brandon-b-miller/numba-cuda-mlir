@@ -49,10 +49,20 @@ public:
 
     RefPtr& operator= (RefPtr&& that) {
         if (this != &that) {
+            // Whatever this held is being dropped, so release it; assigning
+            // over a non-empty RefPtr otherwise leaks the old referent.
+            if (ptr_) reference_remove(*ptr_);
             ptr_ = that.ptr_;
             that.ptr_ = nullptr;
         }
         return *this;
+    }
+
+    void reset() {
+        if (ptr_) {
+            reference_remove(*ptr_);
+            ptr_ = nullptr;
+        }
     }
 
     T& operator* () const {

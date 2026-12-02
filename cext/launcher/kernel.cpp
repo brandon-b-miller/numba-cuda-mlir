@@ -409,13 +409,6 @@ struct ArgMetadata {
     bool is_tma_descriptor() const { return kind == Kind::TMADescriptor; }
 };
 
-// Info needed to copy scalar records back from device to host after kernel
-struct RecordCopyInfo {
-    void* host_ptr;
-    CUdeviceptr device_ptr;
-    size_t size;
-};
-
 struct LaunchHelper {
     std::vector<PyTypeObject*> pyarg_types;
     std::vector<ArgMetadata> arg_metadata;  // Metadata for each argument
@@ -425,16 +418,14 @@ struct LaunchHelper {
     CUcontext cuda_context;
     LaunchHelper* next_free;
     std::vector<void*> aligned_tma_descriptors; // 128-byte aligned storage for TMA descriptors
-    std::vector<RecordCopyInfo> record_copies; // Info for copying scalar records back to host
+    // (owner, record) pairs for host scalar records staged in device memory
+    // for this launch. The owner holds the device allocation; releasing it frees.
+    PyPtr staged_records;
 
     ~LaunchHelper() {
         for (void* ptr : aligned_tma_descriptors) {
             if (ptr)
                 free_aligned_storage(ptr);
-        }
-        for (const auto& info : record_copies) {
-            if (info.device_ptr)
-                g_cuMemFree(info.device_ptr);
         }
     }
 };
@@ -1401,79 +1392,66 @@ void extract_np_complex64(PyObject* pyobj, bool is_constant, LaunchHelper& helpe
     (void)is_constant;
 }
 
+// numba_cuda_mlir.descriptor owns staging a host scalar record in device
+// memory. It imports this extension, so its attributes cannot be looked up
+// while this module is initializing.
+PyObject* descriptor_attr(const char* name) {
+    static PyObject* descriptor = nullptr;
+    if (!descriptor) {
+        descriptor = PyImport_ImportModule("numba_cuda_mlir.descriptor");
+        if (!descriptor) return nullptr;
+    }
+    return PyObject_GetAttrString(descriptor, name);
+}
+
+// Returns the owner of the staging allocation, writing its device address to
+// device_address.
+Result<PyPtr> stage_record(PyObject* record, void** device_address) {
+    PyPtr fn = steal(descriptor_attr("_stage_record"));
+    if (!fn) return ErrorRaised;
+
+    PyPtr staged = steal(PyObject_CallOneArg(fn.get(), record));
+    if (!staged) return ErrorRaised;
+    if (!PyTuple_Check(staged.get()) || PyTuple_GET_SIZE(staged.get()) != 2)
+        return raise(PyExc_TypeError, "_stage_record must return a 2-tuple");
+
+    *device_address = PyLong_AsVoidPtr(PyTuple_GET_ITEM(staged.get(), 0));
+    if (PyErr_Occurred()) return ErrorRaised;
+    return newref(PyTuple_GET_ITEM(staged.get(), 1));
+}
+
+// Synchronizes, then copies each staged record back over the host record it
+// came from. staged is a list of (owner, record) pairs.
+Status flush_staged_records(PyObject* staged) {
+    PyPtr fn = steal(descriptor_attr("_flush_staged_records"));
+    if (!fn) return ErrorRaised;
+
+    PyPtr result = steal(PyObject_CallOneArg(fn.get(), staged));
+    if (!result) return ErrorRaised;
+    return OK;
+}
+
 Status extract_numpy_void(PyObject* pyobj, LaunchHelper& helper) {
-    // numpy.void is a scalar record (structured dtype) on the HOST.
-    // We need to allocate device memory, copy data there, and pass the device pointer.
+    // A numpy.void is a scalar record living in host memory, and the kernel
+    // takes a record by pointer, so it has to be staged in device memory for
+    // the launch and the result copied back afterwards. numba's own
+    // cuda.to_device already does both halves, and holds the allocation for as
+    // long as the object it returns lives, which is what releases it here.
+    void* device_ptr = nullptr;
+    Result<PyPtr> owner = stage_record(pyobj, &device_ptr);
+    if (!owner.is_ok()) return ErrorRaised;
 
-    PyPtr dict = steal(PyObject_GetAttr(pyobj, g___array_interface___pyunicode));
-    if (!dict) return ErrorRaised;
-
-    if (!PyDict_Check(dict.get())) {
-        PyErr_SetString(PyExc_TypeError, "__array_interface__ is not a dict");
-        return ErrorRaised;
+    if (!helper.staged_records) {
+        helper.staged_records = steal(PyList_New(0));
+        if (!helper.staged_records) return ErrorRaised;
     }
-
-    // Get the data pointer (host memory)
-    PyObject* data = PyDict_GetItemWithError(dict.get(), g_data_pyunicode);
-    if (!data) {
-        if (!PyErr_Occurred())
-            PyErr_SetString(PyExc_TypeError, "__array_interface__ is missing 'data'");
+    PyPtr entry = steal(Py_BuildValue("(OO)", owner->get(), pyobj));
+    if (!entry) return ErrorRaised;
+    if (PyList_Append(helper.staged_records.get(), entry.get()) < 0)
         return ErrorRaised;
-    }
 
-    if (!PyTuple_Check(data) || PyTuple_GET_SIZE(data) != 2) {
-        PyErr_SetString(PyExc_TypeError, "__array_interface__['data'] is not a tuple of length 2");
-        return ErrorRaised;
-    }
-
-    PyObject* data_ptr_pylong = PyTuple_GET_ITEM(data, 0);
-    if (!PyLong_Check(data_ptr_pylong)) {
-        PyErr_SetString(PyExc_TypeError, "__array_interface__['data'][0] is not an integer");
-        return ErrorRaised;
-    }
-
-    intptr_t host_ptr_int = pylong_as<intptr_t>(data_ptr_pylong);
-    if (PyErr_Occurred()) return ErrorRaised;
-    void* host_ptr = reinterpret_cast<void*>(host_ptr_int);
-
-    // Get record size from the itemsize attribute of the numpy.void object
-    PyPtr itemsize_obj = steal(PyObject_GetAttrString(pyobj, "itemsize"));
-    if (!itemsize_obj) return ErrorRaised;
-    int64_t record_size = pylong_as<int64_t>(itemsize_obj.get());
-    if (PyErr_Occurred()) return ErrorRaised;
-    if (record_size <= 0) {
-        PyErr_SetString(PyExc_ValueError, "Record itemsize must be positive");
-        return ErrorRaised;
-    }
-
-    // Allocate device memory for the record
-    CUdeviceptr device_ptr = 0;
-    CUresult err = g_cuMemAlloc(&device_ptr, record_size);
-    if (err != CUDA_SUCCESS) {
-        const char* error_name = nullptr;
-        g_cuGetErrorName(err, &error_name);
-        PyErr_Format(PyExc_RuntimeError, "Failed to allocate device memory for record: %s",
-                     error_name ? error_name : "unknown error");
-        return ErrorRaised;
-    }
-
-    // Copy record data from host to device
-    err = g_cuMemcpyHtoD(device_ptr, host_ptr, record_size);
-    if (err != CUDA_SUCCESS) {
-        g_cuMemFree(device_ptr);
-        const char* error_name = nullptr;
-        g_cuGetErrorName(err, &error_name);
-        PyErr_Format(PyExc_RuntimeError, "Failed to copy record to device: %s",
-                     error_name ? error_name : "unknown error");
-        return ErrorRaised;
-    }
-
-    // Save info for copying back after kernel and for cleanup
-    helper.record_copies.push_back({host_ptr, device_ptr, static_cast<size_t>(record_size)});
-
-    // Store the device pointer
     size_t start_idx = helper.cuargs.size();
-    helper.cuargs.push_back(cuda_arg_device_ptr(reinterpret_cast<void*>(device_ptr)));
+    helper.cuargs.push_back(cuda_arg_device_ptr(device_ptr));
     helper.arg_metadata.push_back({ArgMetadata::Kind::Scalar, start_idx, 0});
 
     return OK;
@@ -1534,11 +1512,7 @@ Status extract_cuda_args(PyObject* const* pyargs, size_t num_pyargs,
     }
     helper.aligned_tma_descriptors.clear();
 
-    // Free old record device allocations from previous launch
-    for (const auto& info : helper.record_copies) {
-        if (info.device_ptr) g_cuMemFree(info.device_ptr);
-    }
-    helper.record_copies.clear();
+    helper.staged_records.reset();
 
     helper.cuda_context = nullptr;
     for (size_t i = 0; i < num_pyargs; ++i) {
@@ -2024,10 +1998,7 @@ Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional
             if (ptr) free_aligned_storage(ptr);
         }
         helper->aligned_tma_descriptors.clear();
-        for (const auto& info : helper->record_copies) {
-            if (info.device_ptr) g_cuMemFree(info.device_ptr);
-        }
-        helper->record_copies.clear();
+        helper->staged_records.reset();
 
         size_t n = static_cast<size_t>(num_pyargs);
         helper->cuargs.resize(n);
@@ -2339,25 +2310,12 @@ Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional
         context_synchronized = true;
     }
 
-    // Copy scalar records back from device to host. These blocking DtoH copies
-    // read results the kernel just wrote, so the kernel must have completed
-    // first. Previously that ordering came for free from the (unconditional)
-    // error-check synchronization above; now that the check is debug-gated,
-    // synchronize here when it did not already run.
-    if (!helper->record_copies.empty()) {
-        if (!context_synchronized) {
-            CUresult sync_res = g_cuCtxSynchronize();
-            if (sync_res != CUDA_SUCCESS)
-                return raise(PyExc_RuntimeError, "Failed to synchronize CUDA context: %s",
-                             get_cuda_error(sync_res));
-        }
-        for (const auto& info : helper->record_copies) {
-            CUresult copy_res = g_cuMemcpyDtoH(info.host_ptr, info.device_ptr, info.size);
-            if (copy_res != CUDA_SUCCESS) {
-                return raise(PyExc_RuntimeError, "Failed to copy record back from device: %s",
-                             get_cuda_error(copy_res));
-            }
-        }
+    // Copy staged scalar records back to the host records the caller passed.
+    // These read what the kernel just wrote, so the flush synchronizes first.
+    if (helper->staged_records && PyList_GET_SIZE(helper->staged_records.get()) > 0) {
+        (void)context_synchronized;
+        if (!flush_staged_records(helper->staged_records.get()))
+            return ErrorRaised;
     }
 
     return OK;

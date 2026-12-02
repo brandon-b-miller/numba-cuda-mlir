@@ -68,11 +68,13 @@ from numba_cuda_mlir.numba_cuda.core.target_extension import (
 )
 from numba_cuda_mlir.type_defs.builtin_types import Namespace
 from numba_cuda_mlir.caching import MLIRCache, NullCache
+import ctypes
 import logging
 import warnings
 import numpy as np
 from numba_cuda_mlir.errors import ExtensionError
 from numba_cuda_mlir import _cext
+from cuda.bindings import driver
 from numba_cuda_mlir._cext import LaunchConfiguration
 import cProfile
 import pstats
@@ -188,6 +190,75 @@ def _run_teardown_callback(cb, object_code):
         cb(object_code)
     except Exception:
         logging.exception("teardown callback %r failed for %r", cb, object_code)
+
+
+class _RecordStaging:
+    """Device memory for staging host scalar-record kernel arguments.
+
+    A record reaches the kernel as a pointer, so a ``numpy.void`` on the host
+    has to be copied somewhere the device can read and the result copied back
+    after the launch. Allocations are kept per size and reused rather than
+    made and freed around each launch, which is what the driver calls here
+    cost most of.
+    """
+
+    def __init__(self):
+        self._free = {}  # nbytes -> [device address, ...]
+        self._lock = threading.Lock()
+
+    def acquire(self, nbytes):
+        with self._lock:
+            pool = self._free.get(nbytes)
+            if pool:
+                return pool.pop()
+        err, ptr = driver.cuMemAlloc(nbytes)
+        _check_driver(err, "allocate device memory for a record argument")
+        return int(ptr)
+
+    def release(self, nbytes, ptr):
+        with self._lock:
+            self._free.setdefault(nbytes, []).append(ptr)
+
+
+_record_staging = _RecordStaging()
+
+
+def _check_driver(err, what):
+    if err != driver.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"Failed to {what}: {err}")
+
+
+def _stage_record(record):
+    """Copy a host scalar record into device memory for one launch.
+
+    Returns the device address and a token the launcher holds until the launch
+    has completed and ``_flush_staged_records`` has copied the result back.
+    """
+    nbytes = record.itemsize
+    host_ptr = record.__array_interface__["data"][0]
+    device_ptr = _record_staging.acquire(nbytes)
+    # Blocking, so the record is on the device before the launch is enqueued,
+    # whichever stream the launch goes on.
+    _check_driver(
+        driver.cuMemcpyHtoD(device_ptr, host_ptr, nbytes)[0],
+        "copy a record argument to the device",
+    )
+    return device_ptr, (nbytes, device_ptr, host_ptr)
+
+
+def _flush_staged_records(staged):
+    """Copy staged records back over the host records they were staged from.
+
+    The kernel writes through the pointer it was given, so these reads have to
+    wait for it. ``staged`` is a list of ``(token, record)`` pairs.
+    """
+    _check_driver(driver.cuCtxSynchronize()[0], "synchronize after a record argument")
+    for (nbytes, device_ptr, host_ptr), _record in staged:
+        _check_driver(
+            driver.cuMemcpyDtoH(host_ptr, device_ptr, nbytes)[0],
+            "copy a record argument back from the device",
+        )
+        _record_staging.release(nbytes, device_ptr)
 
 
 def _flatten_arg(arg, out):
