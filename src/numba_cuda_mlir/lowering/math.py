@@ -372,8 +372,19 @@ def _bin_op_cg(op, builder, target, args, kwargs):
         or isinstance(lhs_type, types.Integer)
         and isinstance(rhs_type, types.Boolean)
     )
-    if mixed_integer_boolean_comparison or (
-        isinstance(lhs_type, types.Integer) and isinstance(rhs_type, types.Integer)
+    # Restricted to Integer against Float on purpose. resolve_function_type has
+    # no answer for an ordering predicate on complex operands, and complex
+    # equality already works.
+    mixed_integer_float = (
+        isinstance(lhs_type, types.Integer)
+        and isinstance(rhs_type, types.Float)
+        or isinstance(lhs_type, types.Float)
+        and isinstance(rhs_type, types.Integer)
+    )
+    if (
+        mixed_integer_boolean_comparison
+        or mixed_integer_float
+        or (isinstance(lhs_type, types.Integer) and isinstance(rhs_type, types.Integer))
     ):
         # Ask which promotion was actually resolved
         resolved = builder.context.typing_context.resolve_function_type(

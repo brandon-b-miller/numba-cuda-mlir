@@ -91,8 +91,9 @@ def test_equality_against_unsigned_above_the_sign_boundary(pyop, compare):
 # The promotion width is wrong independently of signedness. float32 cannot
 # represent 16777217, and int32 does not convert to float32 safely, so Numba
 # and NumPy both resolve this comparison in float64.
-@pytest.mark.parametrize("pyop,expected", [(operator.lt, True), (operator.eq, False)],
-                         ids=["lt", "eq"])
+@pytest.mark.parametrize(
+    "pyop,expected", [(operator.lt, True), (operator.eq, False)], ids=["lt", "eq"]
+)
 def test_signed_comparison_uses_the_resolved_width(pyop, expected, compare):
     got = compare(pyop, 16777216.0, np.float32, 16777217, np.int32)
     assert got == expected, (
@@ -103,8 +104,9 @@ def test_signed_comparison_uses_the_resolved_width(pyop, expected, compare):
 # Controls. Below the sign boundary the signed and unsigned readings agree, and
 # arithmetic already asks Numba for the promotion, so these pass either way.
 @pytest.mark.parametrize("pyop", ORDERING + EQUALITY)
-@pytest.mark.parametrize("dtype", UNSIGNED + [np.int8, np.int32, np.int64],
-                         ids=lambda d: np.dtype(d).name)
+@pytest.mark.parametrize(
+    "dtype", UNSIGNED + [np.int8, np.int32, np.int64], ids=lambda d: np.dtype(d).name
+)
 def test_below_the_sign_boundary_is_unchanged(pyop, dtype, compare):
     got = compare(pyop, 2.0, np.float64, 3, dtype)
     assert got == bool(pyop(2.0, 3.0))
