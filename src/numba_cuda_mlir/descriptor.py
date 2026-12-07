@@ -385,6 +385,13 @@ def _ensure_numba_cuda_context():
     return devices.get_context()
 
 
+# An escape hatch back to the native launcher for the whole process. The two
+# paths run the same kernel with the same arguments, so this only changes who
+# packs the parameters.
+_SNAPSHOT_LAUNCH_DISABLED = (
+    os.environ.get("NUMBA_CUDA_MLIR_DISABLE_SNAPSHOT_LAUNCH", "0").strip() == "1"
+)
+
 _MISSING = object()
 _CONFIGURE_CACHE_SIZE = 128
 _CONFIGURE_CACHE_STALE_RETRY_LIMIT = 8
@@ -409,6 +416,13 @@ def _env_int(name, default):
 
 
 _OLD_DISPATCHER_RETAIN_LIMIT = _env_int("NUMBA_CUDA_MLIR_OLD_DISPATCHER_RETAIN_LIMIT", 1024)
+
+
+def _legacy_default_stream():
+    """cuda.core's handle for the stream a launch without one would use."""
+    from cuda.core import LEGACY_DEFAULT_STREAM
+
+    return LEGACY_DEFAULT_STREAM
 
 
 @dataclass(frozen=True)
@@ -476,8 +490,15 @@ class _ArgMarshaller:
         stream_ref=None,
         launch_stream=None,
         dispatch_token_for=None,
+        geometry=None,
     ):
         self._launcher = launcher
+        # (grid, block, sharedmem, cluster) for the launch path that builds a
+        # cuda.core LaunchConfig itself. The native LaunchConfiguration holds
+        # the same values but does not expose them.
+        self._geometry = geometry
+        self._snapshot = {}
+        self._snapshot_off = geometry is None or _SNAPSHOT_LAUNCH_DISABLED
         self._callbacks = []
         # Snapshot extensions for this configured launcher; configure() cache keys
         # include extension identities so replacing the extension list builds a
@@ -838,6 +859,103 @@ class _ArgMarshaller:
         with launch_lock:
             return self._call_impl(*args)
 
+    def _snapshot_for(self, cache_key, argtypes, args):
+        """A prepared cuda.core launch for an already-validated signature.
+
+        The caller reaches this only after matching ``args`` against a cached
+        signature, so which kernel to run is settled and the array properties
+        the kernel was compiled against -- dtype, ndim, layout, readonly and
+        the effective pointer alignment -- have all been checked. What is left
+        is packing the parameters and asking the driver to launch, and that is
+        what this replaces.
+
+        None means the native launcher handles it, which is always safe: the
+        two paths run the same kernel with the same arguments.
+        """
+        from numba_cuda_mlir import _snapshot_launch as snap
+
+        prepared = self._snapshot.get(cache_key, False)
+        if prepared is not False:
+            return prepared
+
+        self._snapshot[cache_key] = None  # pessimistic until it is built
+        disp = self._dispatcher
+        if disp is None or not snap.is_supported(args):
+            return None
+        # Only plain arrays and fixed-width scalars; anything the typer turned
+        # into something else is not ours to pack.
+        for a, ty in zip(args, argtypes):
+            if isinstance(ty, types.Array):
+                # An array whose data pointer does not meet its dtype's
+                # alignment is passed differently; leave it to the extension.
+                if not hasattr(a, "__cuda_array_interface__") or not ty.aligned:
+                    return None
+            elif type(a) not in _FIXED_SCALAR_CLASSES:
+                return None
+        # Anything that makes compilation depend on more than the argument
+        # types, or that needs work after the launch, stays on the old path.
+        if (
+            getattr(disp, "_literal_arg_positions", ())
+            or getattr(disp, "targetoptions", {}).get("debug", False)
+            or self._launch_config is not None
+            or getattr(disp, "_requires_launch_config", False)
+            or _planner_registry.has_planners
+            or getattr(disp, "_module_setup_callbacks", None)
+            or getattr(disp, "_module_teardown_callbacks", None)
+        ):
+            return None
+
+        try:
+            result = self._compile_for_snapshot(argtypes, args)
+            cubin, func_name, cooperative = result
+            grid, block, shmem, cluster = self._geometry
+            from cuda.core import Stream
+            stream = (
+                Stream.from_handle(self._launch_stream)
+                if self._launch_stream
+                else _legacy_default_stream()
+            )
+            prepared = snap.SnapshotLaunch(
+                cubin,
+                func_name,
+                getattr(result, "array_abi", ()),
+                args,
+                argtypes,
+                grid.dims if hasattr(grid, "dims") else tuple(grid),
+                block.dims if hasattr(block, "dims") else tuple(block),
+                int(shmem or 0),
+                None if cluster is None else (cluster.dims if hasattr(cluster, "dims") else tuple(cluster)),
+                bool(cooperative),
+                stream,
+            )
+        except Exception:
+            # Anything unexpected during preparation means the native path,
+            # not a failed launch.
+            return None
+
+        self._snapshot[cache_key] = prepared
+        return prepared
+
+    def _compile_for_snapshot(self, argtypes, args):
+        """Compile against the validated argtypes, as ``_launch`` would."""
+        previous_types = getattr(_compile_arg_types, "types", _MISSING)
+        previous_values = getattr(_compile_arg_types, "values", _MISSING)
+        try:
+            _compile_arg_types.types = tuple(argtypes)
+            _compile_arg_types.values = tuple(args)
+            return self._dispatcher._compile_impl(args)
+        finally:
+            if previous_types is _MISSING:
+                if hasattr(_compile_arg_types, "types"):
+                    del _compile_arg_types.types
+            else:
+                _compile_arg_types.types = previous_types
+            if previous_values is _MISSING:
+                if hasattr(_compile_arg_types, "values"):
+                    del _compile_arg_types.values
+            else:
+                _compile_arg_types.values = previous_values
+
     def _call_impl(self, *args):
         nargs = len(args)
         has_ext = bool(self._extensions)
@@ -867,6 +985,16 @@ class _ArgMarshaller:
                         if ok:
                             for idx, _ in array_checks:
                                 _sync_cuda_array_interface_stream(args[idx])
+                            if not self._snapshot_off:
+                                prepared = self._snapshot_for(
+                                    (type_key, array_checks), cached_argtypes, args
+                                )
+                                if prepared is not None:
+                                    # NotImplemented means the context moved
+                                    # out from under the snapshot.
+                                    result = prepared(args)
+                                    if result is not NotImplemented:
+                                        return result
                             return self._launch(cached_argtypes, args)
 
         reversed_ext = self._extensions[::-1] if has_ext else None
@@ -2214,6 +2342,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             stream_ref=stream_ref,
             launch_stream=launch_stream,
             dispatch_token_for=self._dispatch_token_for,
+            geometry=(griddim, blockdim, configured_sharedmem, cluster),
         )
 
     def _reduce_states(self):
