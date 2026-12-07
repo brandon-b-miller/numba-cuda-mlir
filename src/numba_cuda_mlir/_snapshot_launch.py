@@ -28,6 +28,7 @@ only the two pointer slots per array and hands over an address.
 from __future__ import annotations
 
 import ctypes
+import threading
 
 import numpy as np
 
@@ -150,29 +151,37 @@ def observe(args):
     """
     key = []
     reads = []
+    add_key = key.append
+    add_read = reads.append
     for a in args:
-        cls = type(a)
-        if cls in _SCALAR_CLASSES:
-            if cls is int and not (_INT64_MIN <= a <= _UINT64_MAX):
-                return None
-            key.append(cls)
-            reads.append(None)
-            continue
-
+        # Arrays are the common case, so look for an interface before
+        # testing whether this is a scalar class we know.
         cai = getattr(a, "__cuda_array_interface__", None)
         if cai is None:
-            return None
+            cls = type(a)
+            if cls not in _SCALAR_CLASSES:
+                return None
+            if cls is int and not (_INT64_MIN <= a <= _UINT64_MAX):
+                return None
+            add_key(cls)
+            add_read(None)
+            continue
 
         try:
             typestr = cai["typestr"]
             ptr, readonly = cai["data"]
             shape = cai["shape"]
             strides = cai["strides"]
+            stream = cai["stream"]
         except (KeyError, TypeError, ValueError):
             return None
 
-        info = _typestr_info(typestr)
+        info = _TYPESTR_INFO.get(typestr)
         if info is None:
+            info = _typestr_info(typestr)
+            if info is None:
+                return None
+        elif info is False:
             return None
         itemsize = info[0]
         ndim = len(shape)
@@ -192,8 +201,8 @@ def observe(args):
             )
         if readonly:
             code = -code - 1
-        key.append((cls, typestr, code))
-        reads.append((ptr, shape, strides, cai.get("stream")))
+        add_key((type(a), typestr, code))
+        add_read((ptr, shape, strides, stream))
 
     return tuple(key), reads
 
@@ -204,8 +213,8 @@ class SnapshotLaunch:
     __slots__ = (
         "_kernel", "_object_code", "_config", "_stream", "_abi",
         "_is_array", "_encode", "_slot_of", "_sized", "_nargs",
-        "_values", "_argv", "_params", "_context", "_ctx_get", "_ext_streams",
-        "_stream_ptr",
+        "_values", "_view", "_argv", "_params", "_context", "_ctx_get",
+        "_ext_streams", "_stream_ptr", "_lock",
     )
 
     def __init__(self, cubin, func_name, array_abi, args, argtypes, grid, block,
@@ -217,6 +226,12 @@ class SnapshotLaunch:
         self._abi = tuple(array_abi)
         self._stream = stream
         self._ext_streams = {}
+        # The parameter buffer outlives the launch so a warm launch can write
+        # only the slots that changed, which means two threads launching the
+        # same kernel share it. Filling it and handing its address to the
+        # driver has to be one step, or the second thread's pointers are the
+        # ones the first thread launches with.
+        self._lock = threading.Lock()
         # Work already queued on the stream we launch on is ordered before
         # this launch, so an array whose producer last wrote it there needs
         # no waiting. Arrays produced anywhere else still do.
@@ -285,6 +300,9 @@ class SnapshotLaunch:
         self._sized = [None] * self._nargs
 
         self._values = (ctypes.c_uint64 * max(slots, 1))()
+        # Written through a memoryview rather than the ctypes array itself,
+        # which costs about half as much per slot for the same bytes.
+        self._view = memoryview(self._values).cast("B").cast("Q")
         base = ctypes.addressof(self._values)
         self._argv = (ctypes.c_void_p * max(slots, 1))(
             *[base + 8 * i for i in range(slots)]
@@ -312,48 +330,58 @@ class SnapshotLaunch:
             if int(current) != self._context:
                 return NotImplemented
 
-        values = self._values
+        values = self._view
         slot_of = self._slot_of
         sized = self._sized
         sync = cuda_config.CUDA_ARRAY_INTERFACE_SYNC
         synced = self._stream_ptr  # never wait on the stream we launch on
         array_index = 0
 
-        for i in range(self._nargs):
-            base = slot_of[i]
-            read = reads[i]
-            if read is None:
-                values[base] = self._encode[i](args[i])
-                continue
+        with self._lock:
+            for i in range(self._nargs):
+                base = slot_of[i]
+                read = reads[i]
+                if read is None:
+                    values[base] = self._encode[i](args[i])
+                    continue
 
-            ptr, shape, strides, stream_ptr = read
-            if stream_ptr is not None and sync and stream_ptr != synced:
-                # Arguments commonly share a producer; waiting on it once is
-                # as ordered as waiting on it per argument.
-                self._sync_producer(stream_ptr)
-                synced = stream_ptr
+                ptr, shape, strides, stream_ptr = read
+                if stream_ptr is not None and sync and stream_ptr != synced:
+                    # Arguments commonly share a producer; waiting on it once
+                    # is as ordered as waiting on it per argument.
+                    self._sync_producer(stream_ptr)
+                    synced = stream_ptr
 
-            if sized[i] != (shape, strides):
-                unit = self._abi[array_index][0] if array_index < len(self._abi) else 1
-                ndim = len(shape)
-                if strides is None:
-                    element_strides, acc = [], 1
-                    for extent in reversed(shape):
-                        element_strides.append(acc)
-                        acc *= extent
-                    element_strides.reverse()
-                else:
-                    # The interface counts strides in bytes; the memref counts
-                    # them in elements.
-                    element_strides = [s // unit for s in strides]
-                values[base + 2] = 0
-                for d in range(ndim):
-                    values[base + 3 + d] = shape[d]
-                    values[base + 3 + ndim + d] = element_strides[d] & 0xFFFFFFFFFFFFFFFF
-                sized[i] = (shape, strides)
+                # Compared field by field: building a tuple to compare against
+                # would allocate one per array on every launch.
+                was = sized[i]
+                if was is None or was[0] != shape or was[1] != strides:
+                    unit = (
+                        self._abi[array_index][0]
+                        if array_index < len(self._abi)
+                        else 1
+                    )
+                    ndim = len(shape)
+                    if strides is None:
+                        element_strides, acc = [], 1
+                        for extent in reversed(shape):
+                            element_strides.append(acc)
+                            acc *= extent
+                        element_strides.reverse()
+                    else:
+                        # The interface counts strides in bytes; the memref
+                        # counts them in elements.
+                        element_strides = [s // unit for s in strides]
+                    values[base + 2] = 0
+                    for d in range(ndim):
+                        values[base + 3 + d] = shape[d]
+                        values[base + 3 + ndim + d] = (
+                            element_strides[d] & 0xFFFFFFFFFFFFFFFF
+                        )
+                    sized[i] = (shape, strides)
 
-            values[base] = ptr
-            values[base + 1] = ptr
-            array_index += 1
+                values[base] = ptr
+                values[base + 1] = ptr
+                array_index += 1
 
-        launch(self._stream, self._config, self._kernel, params=self._params)
+            launch(self._stream, self._config, self._kernel, params=self._params)
