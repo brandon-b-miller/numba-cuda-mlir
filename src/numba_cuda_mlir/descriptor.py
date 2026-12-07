@@ -392,6 +392,10 @@ _SNAPSHOT_LAUNCH_DISABLED = (
     os.environ.get("NUMBA_CUDA_MLIR_DISABLE_SNAPSHOT_LAUNCH", "0").strip() == "1"
 )
 
+# Bound by the first _snapshot_prepare, which necessarily runs before any
+# marshaller has a prepared launch to look up.
+_snapshot_launch = None
+
 _MISSING = object()
 _CONFIGURE_CACHE_SIZE = 128
 _CONFIGURE_CACHE_STALE_RETRY_LIMIT = 8
@@ -859,28 +863,37 @@ class _ArgMarshaller:
         with launch_lock:
             return self._call_impl(*args)
 
-    def _snapshot_for(self, cache_key, argtypes, args):
-        """A prepared cuda.core launch for an already-validated signature.
+    def _snapshot_prepare(self, argtypes, args):
+        """Prepare a cuda.core launch for an argument list just validated.
 
         The caller reaches this only after matching ``args`` against a cached
         signature, so which kernel to run is settled and the array properties
         the kernel was compiled against -- dtype, ndim, layout, readonly and
         the effective pointer alignment -- have all been checked. What is left
         is packing the parameters and asking the driver to launch, and that is
-        what this replaces.
+        what the prepared launch replaces on subsequent calls.
 
-        None means the native launcher handles it, which is always safe: the
-        two paths run the same kernel with the same arguments.
+        The launch is filed under the same observation that ``_call_impl``
+        will compute from one read of each argument, so finding it there
+        proves it was compiled for arguments like these. Failing to prepare
+        one is always safe: the native launcher stays the implementation.
         """
+        global _snapshot_launch
         from numba_cuda_mlir import _snapshot_launch as snap
 
+        _snapshot_launch = snap
+
+        seen = snap.observe(args)
+        if seen is None:
+            return None
+        cache_key = seen[0]
         prepared = self._snapshot.get(cache_key, False)
         if prepared is not False:
             return prepared
 
         self._snapshot[cache_key] = None  # pessimistic until it is built
         disp = self._dispatcher
-        if disp is None or not snap.is_supported(args):
+        if disp is None:
             return None
         # Only plain arrays and fixed-width scalars; anything the typer turned
         # into something else is not ours to pack.
@@ -960,6 +973,20 @@ class _ArgMarshaller:
         nargs = len(args)
         has_ext = bool(self._extensions)
 
+        # A launch already prepared for exactly these array properties needs
+        # nothing the dispatcher's signature check would tell it, and the one
+        # read of each interface that identifies it is the same read its
+        # parameters come out of.
+        if self._snapshot and not self._snapshot_off and not has_ext:
+            seen = _snapshot_launch.observe(args)
+            if seen is not None:
+                prepared = self._snapshot.get(seen[0])
+                if prepared is not None:
+                    # NotImplemented means the context moved out from under it.
+                    result = prepared(args, seen[1])
+                    if result is not NotImplemented:
+                        return result
+
         # Fast caches are only valid when no extension can transform values or
         # register per-launch callbacks through prepare_args().
         type_key = None
@@ -986,15 +1013,7 @@ class _ArgMarshaller:
                             for idx, _ in array_checks:
                                 _sync_cuda_array_interface_stream(args[idx])
                             if not self._snapshot_off:
-                                prepared = self._snapshot_for(
-                                    (type_key, array_checks), cached_argtypes, args
-                                )
-                                if prepared is not None:
-                                    # NotImplemented means the context moved
-                                    # out from under the snapshot.
-                                    result = prepared(args)
-                                    if result is not NotImplemented:
-                                        return result
+                                self._snapshot_prepare(cached_argtypes, args)
                             return self._launch(cached_argtypes, args)
 
         reversed_ext = self._extensions[::-1] if has_ext else None

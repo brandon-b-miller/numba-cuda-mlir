@@ -7,14 +7,19 @@ The launcher's job for an ordinary kernel is to turn Python objects into the
 second half is cuda.core's to do. The first half is ours, and it is cheaper
 here than it was in C++, because the extension could only ever see the array
 through ``__cuda_array_interface__`` -- a property that builds a fresh dict on
-every read -- and it was reading it a second time after Python had already
-read it to decide which kernel to launch.
+every read -- and it was reading it again after Python had already read it to
+decide which kernel to launch.
 
-So the protocol is read exactly once per array per launch, and everything
-derived from that read is remembered against *what was read* rather than
-against the object it came from. ``.dtype``, ``.shape`` and ``.strides`` are
-all assignable in place on a numpy ndarray, so a memo keyed on object identity
-goes stale silently; one keyed on the observation simply misses.
+So the protocol is read exactly once per array per launch, by :func:`observe`,
+and everything else comes out of that read: which prepared launch to use, and
+the numbers to put in its parameter buffer. The key :func:`observe` returns
+fixes every array property the kernel was compiled against -- dtype, ndim,
+layout, readonly, and whether the pointer meets its dtype's alignment -- so a
+launch found under it was compiled for these arguments.
+
+``.dtype``, ``.shape`` and ``.strides`` are all assignable in place on a numpy
+ndarray, so a memo keyed on object identity goes stale silently; one keyed on
+the observation simply misses.
 
 The values go into a buffer that outlives the launch, so a warm launch writes
 only the two pointer slots per array and hands over an address.
@@ -26,12 +31,26 @@ import ctypes
 
 import numpy as np
 
+from numba_cuda_mlir.numba_cuda import config as cuda_config
 
-# Arguments this path knows how to marshal. Anything else -- records, tensor
-# maps, torch tensors reached through DLPack, datetimes -- still goes through
-# the extension, which remains the complete implementation.
-_INT_SCALARS = (int, np.integer)
-_FLOAT_SCALARS = (float, np.floating)
+# Scalars whose Numba type follows from the Python class alone. A Python int
+# is the exception -- it is only an int64 while it fits in one -- so it is
+# range-checked where it is observed.
+_SCALAR_CLASSES = frozenset(
+    (bool, int, float)
+    + tuple(
+        getattr(np, name)
+        for name in (
+            "bool_", "int8", "int16", "int32", "int64",
+            "uint8", "uint16", "uint32", "uint64",
+            "float16", "float32", "float64",
+        )
+        if hasattr(np, name)
+    )
+)
+
+_INT64_MIN = -(1 << 63)
+_UINT64_MAX = (1 << 64) - 1
 
 # Scalars the kernel reads at a width the Numba type names exactly. Floats go
 # in as their own bit pattern; integers are masked to their width so a
@@ -42,6 +61,25 @@ _INT_WIDTHS = {
     "int32": 32, "uint32": 32, "int64": 64, "uint64": 64,
     "intp": 64, "uintp": 64,
 }
+
+# Numpy interns its builtin dtypes, so the same object recurs and what we
+# need from it can be read once. ``.str`` in particular builds a string on
+# every access, and this runs per array per launch.
+_DTYPE_INFO = {}
+
+
+def _dtype_info(dtype):
+    """``(typestr, itemsize, alignment)``, or None if not a plain dtype."""
+    info = _DTYPE_INFO.get(dtype)
+    if info is None:
+        if not isinstance(dtype, np.dtype) or dtype.fields or dtype.itemsize <= 0:
+            return None
+        info = (dtype.str, dtype.itemsize, dtype.alignment)
+        _DTYPE_INFO[dtype] = info
+    return info
+
+
+_LAYOUT_CODE = {"C": 0, "F": 1, "A": 2}
 
 
 def _ensure_context():
@@ -65,57 +103,108 @@ def _scalar_encoder(ty):
     raise ValueError(f"no packing for scalar type {name!r}")
 
 
-class _ArrayPlan:
-    """What an array contributes to the parameter list, per observation.
+def _layout(ndim, shape, strides, itemsize):
+    """The Numba layout character for an array with these strides."""
+    if ndim == 0 or strides is None:
+        return "C"
 
-    MLIR's memref calling convention wants, per array:
-    ``(alloc ptr, aligned ptr, offset, sizes..., strides...)``, with strides
-    counted in elements where the array interface reports them in bytes.
+    stride = itemsize
+    c_strides = []
+    for extent in reversed(shape):
+        c_strides.append(stride)
+        stride *= extent
+    c_strides.reverse()
+    if strides == tuple(c_strides):
+        return "C"
+
+    stride = itemsize
+    f_strides = []
+    for extent in shape:
+        f_strides.append(stride)
+        stride *= extent
+    if strides == tuple(f_strides):
+        return "F"
+
+    return "A"
+
+
+def observe(args):
+    """Read each argument once; return ``(key, reads)`` or None.
+
+    ``key`` identifies the prepared launch to use. ``reads`` carries what the
+    packing needs, so nothing is read from the arguments a second time.
+
+    None means some argument is not one this path can marshal -- a record, a
+    dtype the owner normalises to something the interface does not name, an
+    int too wide to be an int64 -- and the native launcher handles it.
     """
-
-    __slots__ = ("ndim", "sizes", "elem_strides")
-
-    def __init__(self, shape, byte_strides, unit):
-        self.ndim = len(shape)
-        self.sizes = tuple(int(s) for s in shape)
-        if byte_strides is None:
-            strides, acc = [], 1
-            for extent in reversed(self.sizes):
-                strides.append(acc)
-                acc *= extent
-            self.elem_strides = tuple(reversed(strides))
-        else:
-            self.elem_strides = tuple(int(s) // unit for s in byte_strides)
-
-
-def is_supported(args):
-    """Whether every argument is one this path can marshal."""
+    key = []
+    reads = []
     for a in args:
+        cls = type(a)
+        if cls in _SCALAR_CLASSES:
+            if cls is int and not (_INT64_MIN <= a <= _UINT64_MAX):
+                return None
+            key.append(cls)
+            reads.append(None)
+            continue
+
         cai = getattr(a, "__cuda_array_interface__", None)
-        if cai is not None:
-            # A structured dtype reports a void typestr. Records reach the
-            # kernel as a staged copy rather than as a memref, so they stay
-            # on the native path.
+        if cai is None:
+            return None
+
+        try:
             typestr = cai["typestr"]
-            if "V" in typestr or typestr.endswith("O"):
-                return False
-            continue
-        if isinstance(a, _INT_SCALARS) and not isinstance(a, bool):
-            continue
-        if isinstance(a, _FLOAT_SCALARS):
-            continue
-        return False
-    return True
+            ptr, readonly = cai["data"]
+        except (KeyError, TypeError, ValueError):
+            return None
+
+        # Only a dtype the interface names exactly. Where the owner's dtype
+        # disagrees -- records, bfloat16 carried as a void -- the compiled
+        # kernel follows the owner, not the interface, so it is not ours.
+        info = _dtype_info(getattr(a, "dtype", None))
+        if info is None or info[0] != typestr:
+            return None
+        itemsize = info[1]
+
+        # These mirror what the dispatcher's own signature check reads, which
+        # prefers the object's attributes and falls back to the interface.
+        shape = getattr(a, "shape", None)
+        shape = cai["shape"] if shape is None else tuple(shape)
+        strides = getattr(a, "strides", None)
+        if strides is None:
+            strides = cai.get("strides")
+        if strides is not None:
+            strides = tuple(strides)
+        ndim = getattr(a, "ndim", None)
+        if ndim is None:
+            ndim = len(shape)
+
+        if strides is None:
+            # Contiguous, and then every stride is a whole number of items.
+            code = (ndim << 3) | (not ptr % info[2])
+        else:
+            code = (
+                (ndim << 3)
+                | (_LAYOUT_CODE[_layout(ndim, shape, strides, itemsize)] << 1)
+                | (not ptr % info[2] and not any(s % itemsize for s in strides))
+            )
+        if readonly:
+            code = -code - 1
+        key.append((cls, typestr, code))
+        reads.append((ptr, shape, strides, cai.get("stream")))
+
+    return tuple(key), reads
 
 
 class SnapshotLaunch:
-    """A kernel prepared for one argument shape, launched through cuda.core."""
+    """A kernel prepared for one observation, launched through cuda.core."""
 
     __slots__ = (
         "_kernel", "_object_code", "_config", "_stream", "_abi",
-        "_is_array", "_encode", "_slot_of", "_plans", "_observed",
-        "_values", "_argv", "_params", "_scalars", "_nargs",
-        "_context", "_ctx_get",
+        "_is_array", "_encode", "_slot_of", "_sized", "_nargs",
+        "_values", "_argv", "_params", "_context", "_ctx_get", "_ext_streams",
+        "_stream_ptr",
     )
 
     def __init__(self, cubin, func_name, array_abi, args, argtypes, grid, block,
@@ -126,6 +215,14 @@ class SnapshotLaunch:
         self._kernel = self._object_code.get_kernel(func_name)
         self._abi = tuple(array_abi)
         self._stream = stream
+        self._ext_streams = {}
+        # Work already queued on the stream we launch on is ordered before
+        # this launch, so an array whose producer last wrote it there needs
+        # no waiting. Arrays produced anywhere else still do.
+        try:
+            self._stream_ptr = int(stream.handle)
+        except (AttributeError, TypeError, ValueError):
+            self._stream_ptr = None
 
         # A kernel launches into whatever context is current on the calling
         # thread, and a thread that has not touched CUDA yet has none -- as
@@ -170,11 +267,12 @@ class SnapshotLaunch:
             None if self._is_array[i] else _scalar_encoder(ty)
             for i, ty in enumerate(argtypes)
         ]
-        self._plans = [None] * self._nargs
-        self._observed = [None] * self._nargs
-        self._scalars = [None] * self._nargs
 
-        # The slot layout is fixed by the signature, so it is computed once.
+        # MLIR's memref calling convention wants, per array, (alloc ptr,
+        # aligned ptr, offset, sizes..., strides...), each its own kernel
+        # parameter. The layout is fixed by the signature, so it is built
+        # once; only the shape-dependent slots are rewritten, and only when
+        # the shape changes.
         self._slot_of = []
         slots = 0
         for i, a in enumerate(args):
@@ -183,6 +281,7 @@ class SnapshotLaunch:
                 slots += 3 + 2 * len(a.__cuda_array_interface__["shape"])
             else:
                 slots += 1
+        self._sized = [None] * self._nargs
 
         self._values = (ctypes.c_uint64 * max(slots, 1))()
         base = ctypes.addressof(self._values)
@@ -191,7 +290,15 @@ class SnapshotLaunch:
         )
         self._params = ctypes.cast(self._argv, ctypes.c_void_p).value if slots else 0
 
-    def __call__(self, args):
+    def _sync_producer(self, stream_ptr):
+        """Wait on the stream the array's producer last wrote it on."""
+        external = self._ext_streams.get(stream_ptr)
+        if external is None:
+            external = _ensure_context().create_external_stream(stream_ptr)
+            self._ext_streams[stream_ptr] = external
+        external.synchronize()
+
+    def __call__(self, args, reads):
         from cuda.core import launch
 
         _, current = self._ctx_get()
@@ -205,33 +312,45 @@ class SnapshotLaunch:
                 return NotImplemented
 
         values = self._values
-        plans = self._plans
-        observed = self._observed
         slot_of = self._slot_of
+        sized = self._sized
+        sync = cuda_config.CUDA_ARRAY_INTERFACE_SYNC
+        synced = self._stream_ptr  # never wait on the stream we launch on
         array_index = 0
 
         for i in range(self._nargs):
             base = slot_of[i]
-            arg = args[i]
-            if not self._is_array[i]:
-                values[base] = self._encode[i](arg)
+            read = reads[i]
+            if read is None:
+                values[base] = self._encode[i](args[i])
                 continue
 
-            # The one read. Everything below comes out of it.
-            cai = arg.__cuda_array_interface__
-            key = (cai["shape"], cai["strides"], cai["typestr"])
-            if observed[i] != key:
+            ptr, shape, strides, stream_ptr = read
+            if stream_ptr is not None and sync and stream_ptr != synced:
+                # Arguments commonly share a producer; waiting on it once is
+                # as ordered as waiting on it per argument.
+                self._sync_producer(stream_ptr)
+                synced = stream_ptr
+
+            if sized[i] != (shape, strides):
                 unit = self._abi[array_index][0] if array_index < len(self._abi) else 1
-                plan = _ArrayPlan(key[0], key[1], unit)
-                plans[i] = plan
-                observed[i] = key
+                ndim = len(shape)
+                if strides is None:
+                    element_strides, acc = [], 1
+                    for extent in reversed(shape):
+                        element_strides.append(acc)
+                        acc *= extent
+                    element_strides.reverse()
+                else:
+                    # The interface counts strides in bytes; the memref counts
+                    # them in elements.
+                    element_strides = [s // unit for s in strides]
                 values[base + 2] = 0
-                for d in range(plan.ndim):
-                    values[base + 3 + d] = plan.sizes[d]
-                    values[base + 3 + plan.ndim + d] = (
-                        plan.elem_strides[d] & 0xFFFFFFFFFFFFFFFF
-                    )
-            ptr = cai["data"][0]
+                for d in range(ndim):
+                    values[base + 3 + d] = shape[d]
+                    values[base + 3 + ndim + d] = element_strides[d] & 0xFFFFFFFFFFFFFFFF
+                sized[i] = (shape, strides)
+
             values[base] = ptr
             values[base + 1] = ptr
             array_index += 1
