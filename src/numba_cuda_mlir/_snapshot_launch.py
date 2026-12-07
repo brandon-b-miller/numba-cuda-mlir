@@ -62,21 +62,31 @@ _INT_WIDTHS = {
     "intp": 64, "uintp": 64,
 }
 
-# Numpy interns its builtin dtypes, so the same object recurs and what we
-# need from it can be read once. ``.str`` in particular builds a string on
-# every access, and this runs per array per launch.
-_DTYPE_INFO = {}
+# What the typestr implies, remembered per distinct typestr. Building a
+# dtype to ask is not free and this runs per array per launch.
+#
+# A void typestr is the one case where the interface does not name the real
+# dtype -- a record, or a bfloat16 carried as two bytes -- and there the
+# compiled kernel follows the owner's dtype instead, so those are refused.
+_TYPESTR_INFO = {}
 
 
-def _dtype_info(dtype):
-    """``(typestr, itemsize, alignment)``, or None if not a plain dtype."""
-    info = _DTYPE_INFO.get(dtype)
+def _typestr_info(typestr):
+    """``(itemsize, alignment)`` for a typestr, or None if not ours."""
+    info = _TYPESTR_INFO.get(typestr)
     if info is None:
-        if not isinstance(dtype, np.dtype) or dtype.fields or dtype.itemsize <= 0:
-            return None
-        info = (dtype.str, dtype.itemsize, dtype.alignment)
-        _DTYPE_INFO[dtype] = info
-    return info
+        try:
+            dtype = np.dtype(typestr)
+        except TypeError:
+            info = False
+        else:
+            info = (
+                False
+                if dtype.char == "V" or dtype.fields or dtype.itemsize <= 0
+                else (dtype.itemsize, dtype.alignment)
+            )
+        _TYPESTR_INFO[typestr] = info
+    return info or None
 
 
 _LAYOUT_CODE = {"C": 0, "F": 1, "A": 2}
@@ -156,38 +166,29 @@ def observe(args):
         try:
             typestr = cai["typestr"]
             ptr, readonly = cai["data"]
+            shape = cai["shape"]
+            strides = cai["strides"]
         except (KeyError, TypeError, ValueError):
             return None
 
-        # Only a dtype the interface names exactly. Where the owner's dtype
-        # disagrees -- records, bfloat16 carried as a void -- the compiled
-        # kernel follows the owner, not the interface, so it is not ours.
-        info = _dtype_info(getattr(a, "dtype", None))
-        if info is None or info[0] != typestr:
+        info = _typestr_info(typestr)
+        if info is None:
             return None
-        itemsize = info[1]
+        itemsize = info[0]
+        ndim = len(shape)
 
-        # These mirror what the dispatcher's own signature check reads, which
-        # prefers the object's attributes and falls back to the interface.
-        shape = getattr(a, "shape", None)
-        shape = cai["shape"] if shape is None else tuple(shape)
-        strides = getattr(a, "strides", None)
-        if strides is None:
-            strides = cai.get("strides")
-        if strides is not None:
-            strides = tuple(strides)
-        ndim = getattr(a, "ndim", None)
-        if ndim is None:
-            ndim = len(shape)
-
+        # Everything here comes out of the interface rather than the object's
+        # own attributes, which is both cheaper -- cupy recomputes .shape and
+        # .strides on every access -- and closer to the truth, since the
+        # interface is what the parameters are packed from.
         if strides is None:
             # Contiguous, and then every stride is a whole number of items.
-            code = (ndim << 3) | (not ptr % info[2])
+            code = (ndim << 3) | (not ptr % info[1])
         else:
             code = (
                 (ndim << 3)
                 | (_LAYOUT_CODE[_layout(ndim, shape, strides, itemsize)] << 1)
-                | (not ptr % info[2] and not any(s % itemsize for s in strides))
+                | (not ptr % info[1] and not any(s % itemsize for s in strides))
             )
         if readonly:
             code = -code - 1
