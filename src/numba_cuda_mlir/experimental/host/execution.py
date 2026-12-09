@@ -3,10 +3,9 @@
 
 import ctypes
 import threading
-from functools import lru_cache
 
+from numba_cuda_mlir.experimental.host import extension
 from numba_cuda_mlir.numba_cuda import types
-from numba_cuda_mlir.numba_cuda.typing.ctypes_utils import to_ctypes
 from numba_cuda_mlir.runtime_errors import ErrorCode
 
 try:
@@ -16,22 +15,6 @@ except ImportError as exc:
     _EXECUTION_ENGINE_IMPORT_ERROR = exc
 else:
     _EXECUTION_ENGINE_IMPORT_ERROR = None
-
-
-@lru_cache(maxsize=None)
-def scalar_ctype(typ):
-    typ = types.unliteral(typ)
-    if (
-        isinstance(typ, types.Boolean)
-        or isinstance(typ, types.Integer)
-        and typ.bitwidth in (8, 16, 32, 64)
-        or isinstance(typ, types.Float)
-        and typ.bitwidth in (32, 64)
-    ):
-        return to_ctypes(typ)
-    raise TypeError(
-        f"host_jit supports only boolean, integer, and float32/float64 scalars; got {typ}"
-    )
 
 
 def _prepare_argument_slots(arg_ctypes, args):
@@ -65,10 +48,10 @@ class ExecutionEngine:
         self._packed_function = self.engine.lookup(symbol_name)
 
     def get_callable(self):
-        arg_ctypes = tuple(scalar_ctype(typ) for typ in self.signature.args)
+        arg_ctypes = tuple(extension.native_ctype(typ) for typ in self.signature.args)
         return_type = self.signature.return_type
         return_ctype = (
-            None if isinstance(return_type, types.NoneType) else scalar_ctype(return_type)
+            None if isinstance(return_type, types.NoneType) else extension.native_ctype(return_type)
         )
         packed_type = ctypes.c_void_p * (len(arg_ctypes) + (return_ctype is not None))
 

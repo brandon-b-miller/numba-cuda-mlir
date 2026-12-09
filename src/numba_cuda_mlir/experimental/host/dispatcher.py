@@ -4,7 +4,7 @@
 import inspect
 from functools import update_wrapper
 
-from numba_cuda_mlir.experimental.host.execution import scalar_ctype
+from numba_cuda_mlir.experimental.host import extension
 from numba_cuda_mlir.numba_cuda import types
 from numba_cuda_mlir.numba_cuda.core import sigutils
 from numba_cuda_mlir.numba_cuda.core.compiler_lock import global_compiler_lock
@@ -48,8 +48,8 @@ class Dispatcher:
         for annotation in self._arg_annotations:
             if annotation is not inspect.Signature.empty:
                 if not isinstance(annotation, types.Type):
-                    raise TypeError("host_jit annotations must be Numba scalar types")
-                scalar_ctype(annotation)
+                    raise TypeError("host_jit annotations must be Numba types")
+                extension.check_supported(annotation, "an argument", error=TypeError)
 
     def compile(self, sig):
         argtypes, return_type = sigutils.normalize_signature(sig)
@@ -90,6 +90,11 @@ class Dispatcher:
     def __call__(self, *args, **kwargs):
         argtypes = self._process_args(args, kwargs)
         result = self.compile(argtypes)
+        if result.entry_point is None:
+            raise TypeError(
+                f"host_jit compiled {self.py_func.__qualname__}{result.signature} but cannot "
+                "call it: one of its types has no native representation. Use inspect_mlir()."
+            )
         return result.entry_point(*args)
 
     def _process_args(self, args, kwargs):
@@ -97,11 +102,12 @@ class Dispatcher:
             raise TypeError("host_jit does not support keyword arguments")
         if len(args) != len(self._arg_annotations):
             raise TypeError(f"expected {len(self._arg_annotations)} arguments, got {len(args)}")
-        # Validate actual scalars before annotations select the specialization;
-        # execution owns their subsequent Python-to-native slot conversion.
+        # Validate the actual arguments before annotations select the
+        # specialization; execution owns their subsequent Python-to-native slot
+        # conversion.
         actual_types = tuple(typeof(value, Purpose.argument) for value in args)
         for typ in actual_types:
-            scalar_ctype(typ)
+            extension.check_supported(typ, "an argument", error=TypeError)
         return tuple(
             annotation if isinstance(annotation, types.Type) else actual_type
             for annotation, actual_type in zip(self._arg_annotations, actual_types, strict=True)

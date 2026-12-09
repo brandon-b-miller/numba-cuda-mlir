@@ -5,6 +5,7 @@ import operator
 
 from numba_cuda_mlir._mlir import ir
 from numba_cuda_mlir._mlir.dialects import arith, cf, func, math
+from numba_cuda_mlir.experimental.host import extension
 from numba_cuda_mlir.lowering_utilities import constant, get_or_insert_function
 from numba_cuda_mlir import mlir_lowering
 from numba_cuda_mlir.numba_cuda import types
@@ -12,6 +13,9 @@ from numba_cuda_mlir.numba_cuda.core import ir as numba_ir
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
 from numba_cuda_mlir.runtime_errors import ErrorCode
 from numba_cuda_mlir.tools import generate_mangled_name
+
+# Types whose values are only ever the callee of a call.
+_CALLABLE_TYPES = (types.NumberClass, types.Function, types.BoundFunction)
 
 
 class Lower(mlir_lowering.MLIRLower):
@@ -116,8 +120,12 @@ class Lower(mlir_lowering.MLIRLower):
 
     def lower_assign(self, inst):
         typ = types.unliteral(self.get_numba_type(inst.target.name))
-        if isinstance(typ, (types.Array, types.BaseTuple, types.Complex, types.Optional)):
-            raise TypingError(f"host_jit supports scalar values only; got {typ}")
+        # These have no built-in host representation, but a library that
+        # registers one owns the type and decides what it means here.
+        if isinstance(
+            typ, (types.Array, types.BaseTuple, types.Complex, types.Optional)
+        ) and not extension.is_supported(typ):
+            raise TypingError(f"host_jit has no registered host type for {typ}")
         super().lower_assign(inst)
 
     def lower_free_var_assign(self, target, free_var):
@@ -163,23 +171,44 @@ class Lower(mlir_lowering.MLIRLower):
 
     def lower_getattr_assign(self, target, value, attr):
         typ = self.get_numba_type(target.name)
-        # Module attributes identifying supported scalar constructors may be
-        # resolved by shared lowering; scalar/custom attribute access is not.
-        if not isinstance(typ, types.NumberClass):
+        # Naming a callable is not itself an operation: the attribute is only
+        # resolved so the following call can be lowered. Reading data out of a
+        # value is a real operation and has no host support.
+        if not isinstance(typ, _CALLABLE_TYPES):
             raise TypingError(f"host_jit does not support attribute access {attr!r}")
         super().lower_getattr_assign(target, value, attr)
 
     def lower_call_expr_assign(self, target, fn, args, kws, expr=None):
         value = self.load_var(fn)
         typ = self.get_numba_type(fn.name)
-        if value not in (range, bool, int, float, abs) and not isinstance(typ, types.NumberClass):
-            raise TypingError(
-                f"host_jit does not support calls to {getattr(value, '__qualname__', value)!r}; "
-                "only range and scalar constructors/abs are supported"
-            )
-        if value not in (range, abs) and (kws or len(args) != 1):
-            raise TypingError("host_jit scalar constructors require one positional argument")
+        # A library reaches host_jit through the shared lowering registry, so a
+        # call that resolves to a registered lowering needs no permission here.
+        if self._registered_call_builder(target, fn, args, kws, expr) is None:
+            if value not in (range, bool, int, float, abs) and not isinstance(
+                typ, types.NumberClass
+            ):
+                raise TypingError(
+                    f"host_jit does not support calls to "
+                    f"{getattr(value, '__qualname__', value)!r}; only range, scalar "
+                    "constructors/abs, and registered library operations are supported"
+                )
+            if value not in (range, abs) and (kws or len(args) != 1):
+                raise TypingError("host_jit scalar constructors require one positional argument")
         super().lower_call_expr_assign(target, fn, args, kws, expr)
+
+    def _registered_call_builder(self, target, fn, args, kws, expr):
+        """The registered lowering for this call site, if a library supplied one."""
+        signature = self.fndesc.calltypes.get(expr) if expr is not None else None
+        if signature is None:
+            argument_types = [self.get_numba_type(arg.name) for arg in args]
+            argument_types += [self.get_numba_type(var.name) for _, var in kws]
+            signature = self.get_numba_type(target.name)(*argument_types)
+        try:
+            return self.get_registered_builder(fn, signature)
+        except Exception:
+            # Only a probe: a call site that cannot even be looked up is left
+            # to the checks below to reject with a host_jit-specific message.
+            return None
 
     def lower_binop_expr_assign(self, target, fn, lhs, rhs):
         if fn in (

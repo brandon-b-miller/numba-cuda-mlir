@@ -2,5 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from numba_cuda_mlir.experimental.host.decorators import host_jit
+from numba_cuda_mlir.experimental.host.extension import register_host_type
 
-__all__ = ["host_jit"]
+__all__ = ["host_jit", "register_host_type"]
