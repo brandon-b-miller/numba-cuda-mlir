@@ -1808,8 +1808,15 @@ class OwnedPointer:
             try:
                 mem.refct -= 1
                 assert mem.refct >= 0
-                if mem.refct == 0:
-                    mem.free()
+                if mem.refct == 0 and getattr(mem, "_finalizer", None) is not None:
+                    # A context reset retires allocation finalizers while the
+                    # pointers referring to them are still alive, so the last
+                    # reference can be dropped after the memory is already
+                    # gone. free() treats that as a double free and raises,
+                    # which cannot be caught from a weakref callback and
+                    # surfaces against whichever test is running.
+                    if mem._finalizer.alive:
+                        mem.free()
             except ReferenceError:
                 # ignore reference error here
                 pass
