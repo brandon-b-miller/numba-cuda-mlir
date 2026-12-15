@@ -299,7 +299,10 @@ def host_type(python_type=None, *, name: str | None = None, ctype=None):
         @register_model(host_cls)
         class _HostTypeModel(PrimitiveModel):
             def __init__(self, dmm, fe_type):
-                super().__init__(dmm, fe_type, fe_type.mlir_type())
+                ty = fe_type.mlir_type()
+                if hasattr(ty, "to_mlir"):
+                    ty = ty.to_mlir()
+                super().__init__(dmm, fe_type, ty)
 
         register_host_type(
             label,
@@ -423,34 +426,40 @@ def _make_lower_wrapper(infer_sig: inspect.Signature, hints: dict[str, Any], low
     lower_params = inspect.signature(lower).parameters
     wants_result_type = "result_type" in lower_params
 
+    def _resolve_arg(builder, name, val):
+        ann = hints.get(name, Any)
+        if _extract_static(ann) is not None:
+            if hasattr(val, "name"):
+                arg_type = builder.get_numba_type(val.name)
+                if isinstance(arg_type, types.NoneType):
+                    return None
+                if isinstance(arg_type, types.Literal):
+                    return arg_type.literal_value
+                raise TypingError(
+                    f"host_jit parameter {name!r} requires a compile-time constant, got {arg_type}"
+                )
+            return val
+        return builder.load_var(val)
+
     def wrapper(builder, target, args, kws):
         bound = infer_sig.bind(*args, **dict(kws))
         bound.apply_defaults()
 
-        call_kwargs = {}
+        lower_args = []
+        lower_kwargs = {}
         for name, val in bound.arguments.items():
-            ann = hints.get(name, Any)
-            if _extract_static(ann) is not None:
-                if hasattr(val, "name"):
-                    arg_type = builder.get_numba_type(val.name)
-                    if isinstance(arg_type, types.NoneType):
-                        call_kwargs[name] = None
-                    elif isinstance(arg_type, types.Literal):
-                        call_kwargs[name] = arg_type.literal_value
-                    else:
-                        raise TypingError(
-                            f"host_jit parameter {name!r} requires a compile-time constant, "
-                            f"got {arg_type}"
-                        )
-                else:
-                    call_kwargs[name] = val
+            resolved = _resolve_arg(builder, name, val)
+            if infer_sig.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY:
+                lower_kwargs[name] = resolved
             else:
-                call_kwargs[name] = builder.load_var(val)
+                lower_args.append(resolved)
 
         if wants_result_type:
-            call_kwargs["result_type"] = builder.get_value_type(builder.get_numba_type(target.name))
+            lower_kwargs["result_type"] = builder.get_value_type(
+                builder.get_numba_type(target.name)
+            )
 
-        result = lower(**call_kwargs)
+        result = lower(*lower_args, **lower_kwargs)
         builder.store_var(target, result)
 
     return wrapper
@@ -578,9 +587,16 @@ def host_attr(host_type_cls, name: str):
 
     def decorate(cls):
         infer = _extract_method(cls, "infer")
-        lower = _extract_method(cls, "lower")
-        lower_params = inspect.signature(lower).parameters
-        wants_result_type = "result_type" in lower_params
+        raw_lower = cls.__dict__.get("lower")
+        if isinstance(raw_lower, staticmethod):
+            raw_lower = raw_lower.__func__
+        if raw_lower is None or not (callable(raw_lower) or hasattr(raw_lower, "lower_type")):
+            raise TypeError(f"{cls.__name__} must define lower(...)")
+
+        is_static_builder = hasattr(raw_lower, "lower_type")
+        wants_result_type = (
+            False if is_static_builder else "result_type" in inspect.signature(raw_lower).parameters
+        )
 
         class _AttrTemplate(AttributeTemplate):
             key = host_type_cls
@@ -595,12 +611,14 @@ def host_attr(host_type_cls, name: str):
 
         @host_lowering_registry.lower_getattr(host_type_cls, name)
         def _lower_attr(context, builder, target, value):
-            val = builder.load_var(value)
-            if wants_result_type:
-                result_type = builder.get_value_type(builder.get_numba_type(target.name))
-                res = lower(val, result_type=result_type)
+            result_type = builder.get_value_type(builder.get_numba_type(target.name))
+            if is_static_builder:
+                res = raw_lower.lower_type(builder.get_numba_type(value.name), result_type)
             else:
-                res = lower(val)
+                val = builder.load_var(value)
+                res = (
+                    raw_lower(val, result_type=result_type) if wants_result_type else raw_lower(val)
+                )
             builder.store_var(target, res)
 
         return cls

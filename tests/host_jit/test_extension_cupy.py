@@ -2,16 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Worked CuPy example for the minimal ``host_jit`` extension API.
 
-Notice what this file does *not* import: no ``types.Type`` subclassing, no
-``DataModelManager`` / ``PrimitiveModel``, no ``typeof_impl``, no
-``CallableTemplate`` / ``AbstractTemplate``, no ``lowering_registry``, and no
-``refresh_registries()``.  The extension answers only the four questions the
-compiler cannot answer on its own:
-
-1. ``from_object`` — what static properties to extract from a ``cupy.ndarray``.
-2. ``mlir_type``   — what MLIR type carries those static properties.
-3. ``infer``       — what type an operation produces.
-4. ``lower``       — what MLIR ops implement it at the active insertion point.
+Read the CuPy registration block below as the PR a CuPy maintainer would
+review: zero MLIR imports, zero Numba-internal imports, no ``AffineMap`` /
+``RankedTensorType`` / ``InsertionPoint`` / ``YieldOp`` boilerplate.  Every
+line states a CuPy semantic fact and nothing else.
 """
 
 from __future__ import annotations
@@ -23,65 +17,23 @@ import pytest
 
 cp = pytest.importorskip("cupy")
 
-from numba_cuda_mlir._mlir import ir
-from numba_cuda_mlir._mlir.dialects import arith, linalg, tensor
 from numba_cuda_mlir.experimental.host import (
     Static,
+    Tensor,
+    elementwise,
     host_attr,
     host_jit,
     host_method,
     host_op,
     host_type,
-    to_mlir_type,
+    reduce,
+    static_attr,
 )
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
 
 
 # ---------------------------------------------------------------------------
-# Minimal MLIR helpers for emitting linalg ops
-# ---------------------------------------------------------------------------
-
-
-def _maps(*affine_maps):
-    return ir.ArrayAttr.get([ir.AffineMapAttr.get(m) for m in affine_maps])
-
-
-def _iterators(*kinds: str):
-    return ir.ArrayAttr.get([ir.Attribute.parse(f"#linalg.iterator_type<{k}>") for k in kinds])
-
-
-def _dynamic_extents(value: ir.Value, axes=None):
-    index = ir.IndexType.get()
-    tensor_type = ir.RankedTensorType(value.type)
-    axes = range(tensor_type.rank) if axes is None else axes
-    return [
-        tensor.dim(value, arith.constant(index, axis))
-        for axis in axes
-        if tensor_type.is_dynamic_dim(axis)
-    ]
-
-
-def _lower_binary_elementwise(lhs: ir.Value, rhs: ir.Value, result_type: ir.Type, combine):
-    tensor_type = ir.RankedTensorType(result_type)
-    rank = tensor_type.rank
-    elem = tensor_type.element_type
-    identity = ir.AffineMap.get_identity(rank)
-    init = tensor.empty(_dynamic_extents(lhs), elem)
-    op = linalg.GenericOp(
-        [result_type],
-        [lhs, rhs],
-        [init],
-        _maps(identity, identity, identity),
-        _iterators(*(["parallel"] * rank)),
-    )
-    block = op.regions[0].blocks.append(elem, elem, elem)
-    with ir.InsertionPoint(block):
-        linalg.YieldOp([combine(block.arguments[0], block.arguments[1])])
-    return op.results[0]
-
-
-# ---------------------------------------------------------------------------
-# CuPy host extension: the four blanks
+# CuPy host extension — what a CuPy PR actually contains
 # ---------------------------------------------------------------------------
 
 
@@ -94,9 +46,8 @@ class CuPyArray:
     def from_object(cls, arr: cp.ndarray):
         return cls(dtype=arr.dtype, ndim=arr.ndim)
 
-    def mlir_type(self) -> ir.Type:
-        dyn = ir.ShapedType.get_dynamic_size()
-        return ir.RankedTensorType.get([dyn] * self.ndim, to_mlir_type(self.dtype))
+    def mlir_type(self):
+        return Tensor(self.dtype, self.ndim)
 
 
 def _same_float_array(lhs: CuPyArray, rhs: CuPyArray):
@@ -107,20 +58,14 @@ def _same_float_array(lhs: CuPyArray, rhs: CuPyArray):
 
 @host_op(cp.multiply, operator.mul)
 class Multiply:
-    def infer(lhs: CuPyArray, rhs: CuPyArray):
-        return _same_float_array(lhs, rhs)
-
-    def lower(lhs: ir.Value, rhs: ir.Value, *, result_type: ir.Type) -> ir.Value:
-        return _lower_binary_elementwise(lhs, rhs, result_type, arith.mulf)
+    infer = _same_float_array
+    lower = elementwise(lambda a, b: a * b)
 
 
 @host_op(cp.add, operator.add)
 class Add:
-    def infer(lhs: CuPyArray, rhs: CuPyArray):
-        return _same_float_array(lhs, rhs)
-
-    def lower(lhs: ir.Value, rhs: ir.Value, *, result_type: ir.Type) -> ir.Value:
-        return _lower_binary_elementwise(lhs, rhs, result_type, arith.addf)
+    infer = _same_float_array
+    lower = elementwise(lambda a, b: a + b)
 
 
 @host_op(cp.sum)
@@ -135,43 +80,13 @@ class Sum:
             return None
         return CuPyArray(a.dtype, a.ndim - 1) if a.ndim > 1 else a.dtype
 
-    def lower(a: ir.Value, axis: int | None = None, *, result_type: ir.Type) -> ir.Value:
-        in_type = ir.RankedTensorType(a.type)
-        rank = in_type.rank
-        elem = in_type.element_type
-        zero = arith.constant(elem, 0.0)
-
-        if axis is None:
-            seed = linalg.fill(zero, outs=[tensor.empty([], elem)])
-            op = linalg.GenericOp(
-                [ir.RankedTensorType.get([], elem)],
-                [a],
-                [seed],
-                _maps(ir.AffineMap.get_identity(rank), ir.AffineMap.get(rank, 0, [])),
-                _iterators(*(["reduction"] * rank)),
-            )
-            block = op.regions[0].blocks.append(elem, elem)
-            with ir.InsertionPoint(block):
-                linalg.YieldOp([arith.addf(block.arguments[0], block.arguments[1])])
-            return tensor.extract(op.results[0], [])
-
-        norm_axis = axis + rank if axis < 0 else axis
-        kept = [d for d in range(rank) if d != norm_axis]
-        out_dims = [ir.AffineDimExpr.get(d) for d in kept]
-        out_tensor = ir.RankedTensorType.get([ir.ShapedType.get_dynamic_size()] * len(kept), elem)
-        seed = linalg.fill(zero, outs=[tensor.empty(_dynamic_extents(a, axes=kept), elem)])
-        iters = ["reduction" if d == norm_axis else "parallel" for d in range(rank)]
-        op = linalg.GenericOp(
-            [out_tensor],
-            [a],
-            [seed],
-            _maps(ir.AffineMap.get_identity(rank), ir.AffineMap.get(rank, 0, out_dims)),
-            _iterators(*iters),
-        )
-        block = op.regions[0].blocks.append(elem, elem)
-        with ir.InsertionPoint(block):
-            linalg.YieldOp([arith.addf(block.arguments[0], block.arguments[1])])
-        return op.results[0] if kept else tensor.extract(op.results[0], [])
+    lower = reduce(
+        lambda acc, x: acc + x,
+        identity=0,
+        empty="identity",
+        associative=True,
+        commutative=True,
+    )
 
 
 @host_attr(CuPyArray, "ndim")
@@ -179,9 +94,7 @@ class Ndim:
     def infer(a: CuPyArray):
         return int
 
-    def lower(a: ir.Value, *, result_type: ir.Type) -> ir.Value:
-        rank = ir.RankedTensorType(a.type).rank
-        return arith.constant(result_type, rank)
+    lower = static_attr(lambda a: a.ndim)
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +103,8 @@ class Ndim:
 
 
 def _verify_mlir(mlir_text: str) -> None:
+    from numba_cuda_mlir._mlir import ir
+
     with ir.Context():
         module = ir.Module.parse(mlir_text)
         assert module.operation.verify()
@@ -233,10 +148,14 @@ def test_cupy_methods_operators_static_axis_and_multi_return():
     assert "arith.addf" in result.mlir
 
 
-def test_keyword_static_axis_and_host_scalar_composition():
+def test_keyword_static_axis_negative_axis_and_scalar_composition():
     @host_jit
     def shifted_row_sum(a):
         return cp.sum(a, axis=1)
+
+    @host_jit
+    def last_axis_sum(a):
+        return a.sum(-1)
 
     @host_jit
     def scaled_total(a):
@@ -247,6 +166,11 @@ def test_keyword_static_axis_and_host_scalar_composition():
     _verify_mlir(r1.mlir)
     assert "(%arg0: tensor<?x?xf32>) -> tensor<?xf32>" in r1.mlir
     assert 'iterator_types = ["parallel", "reduction"]' in r1.mlir
+
+    r_neg = last_axis_sum.compile((CuPyArray.from_object(mat),))
+    _verify_mlir(r_neg.mlir)
+    assert "(%arg0: tensor<?x?xf32>) -> tensor<?xf32>" in r_neg.mlir
+    assert 'iterator_types = ["parallel", "reduction"]' in r_neg.mlir
 
     vec = cp.ones(16, dtype=cp.float32)
     r2 = scaled_total.compile((CuPyArray.from_object(vec),))
@@ -269,6 +193,33 @@ def test_host_attr_and_live_object_compile_only_behavior():
     mlir_text = next(iter(mlir_by_sig.values()))
     _verify_mlir(mlir_text)
     assert "arith.constant 2 : i64" in mlir_text
+
+
+def test_raw_mlir_escape_hatch_uses_the_same_slot():
+    from numba_cuda_mlir._mlir import ir
+    from numba_cuda_mlir._mlir.dialects import arith, tensor
+
+    def first_dim(a):
+        raise NotImplementedError("host_jit only")
+
+    @host_op(first_dim)
+    class FirstDim:
+        def infer(a: CuPyArray):
+            return int
+
+        def lower(a: ir.Value, *, result_type: ir.Type) -> ir.Value:
+            dim = tensor.dim(a, arith.constant(ir.IndexType.get(), 0))
+            return arith.index_cast(result_type, dim)
+
+    @host_jit
+    def leading_extent(a):
+        return first_dim(a)
+
+    vec = cp.ones(32, dtype=cp.float32)
+    res = leading_extent.compile((CuPyArray.from_object(vec),))
+    _verify_mlir(res.mlir)
+    assert "tensor.dim" in res.mlir
+    assert "arith.index_cast" in res.mlir
 
 
 def test_host_type_does_not_clobber_global_cuda_typeof():
