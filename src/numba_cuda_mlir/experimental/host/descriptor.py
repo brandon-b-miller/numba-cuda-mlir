@@ -4,17 +4,35 @@
 from functools import cached_property
 
 from numba_cuda_mlir.descriptor import MLIRTargetContext, MLIRTypingContext
+from numba_cuda_mlir.experimental.host import extension
 from numba_cuda_mlir.numba_cuda.core.target_extension import CPU, target_registry
+
+
+class HostTypingContext(MLIRTypingContext):
+    def load_additional_registries(self):
+        super().load_additional_registries()
+        self.install_registry(extension.host_typing_registry)
+
+    def resolve_value_type(self, val):
+        if (host_ty := extension.try_typeof_host(val)) is not None:
+            return host_ty
+        return super().resolve_value_type(val)
+
+
+class HostTargetContext(MLIRTargetContext):
+    def load_additional_registries(self):
+        super().load_additional_registries()
+        self.install_registry(extension.host_lowering_registry)
 
 
 class TargetDescriptor:
     @cached_property
     def typing_context(self):
-        return MLIRTypingContext()
+        return HostTypingContext()
 
     @cached_property
     def target_context(self):
-        return MLIRTargetContext(self.typing_context, target="numba_cuda_mlir_host")
+        return HostTargetContext(self.typing_context, target="numba_cuda_mlir_host")
 
 
 class Target(CPU):

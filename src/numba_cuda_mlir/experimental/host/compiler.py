@@ -4,15 +4,15 @@
 from dataclasses import dataclass
 from typing import Any
 
+from numba_cuda_mlir.experimental.host import extension
 from numba_cuda_mlir.experimental.host.descriptor import target
-from numba_cuda_mlir.experimental.host.execution import ExecutionEngine, scalar_ctype
+from numba_cuda_mlir.experimental.host.execution import ExecutionEngine
 from numba_cuda_mlir.experimental.host.lowering import Lower
 from numba_cuda_mlir.experimental.host.optimization import lower_to_llvm_dialect
 from numba_cuda_mlir import mlir_compiler
 from numba_cuda_mlir.mlir_lowering import get_mlir_module_str
-from numba_cuda_mlir.numba_cuda import compiler, types, typing
+from numba_cuda_mlir.numba_cuda import compiler, typing
 from numba_cuda_mlir.numba_cuda.core.compiler_lock import global_compiler_lock
-from numba_cuda_mlir.numba_cuda.core.errors import TypingError
 from numba_cuda_mlir.numba_cuda.core.compiler_machinery import register_pass
 from numba_cuda_mlir.numba_cuda.core.target_extension import target_override
 from numba_cuda_mlir.numba_cuda.flags import Flags
@@ -30,7 +30,7 @@ class HostCompileResult:
     signature: typing.Signature
     fndesc: Any
     mlir: str
-    llvm_mlir: str
+    llvm_mlir: str | None
     entry_point: Any
     execution_engine: Any
     metadata: dict[str, Any]
@@ -41,11 +41,7 @@ class Backend(mlir_compiler.MLIRBackend):
     _name = "host_backend"
 
     def run_pass(self, state):
-        if not isinstance(state.return_type, types.NoneType):
-            try:
-                scalar_ctype(state.return_type)
-            except TypeError as exc:
-                raise TypingError(str(exc)) from exc
+        extension.check_supported(state.return_type, "a return value")
         return super().run_pass(state)
 
     def create_lowerer(self, state, fndesc):
@@ -53,14 +49,12 @@ class Backend(mlir_compiler.MLIRBackend):
 
 
 @global_compiler_lock
-def compile_to_llvm_dialect(pyfunc, return_type, args, targetoptions):
-    try:
-        for arg in args:
-            scalar_ctype(arg)
-        if return_type is not None and not isinstance(return_type, types.NoneType):
-            scalar_ctype(return_type)
-    except TypeError as exc:
-        raise TypingError(str(exc)) from exc
+def compile_host_mlir(pyfunc, return_type, args, targetoptions):
+    """Run the Numba frontend and MLIR lowering, stopping at host MLIR."""
+    for arg in args:
+        extension.check_supported(arg, "an argument")
+    if return_type is not None:
+        extension.check_supported(return_type, "a return value")
     typingctx = target.typing_context
     targetctx = target.target_context
     flags = Flags()
@@ -80,20 +74,34 @@ def compile_to_llvm_dialect(pyfunc, return_type, args, targetoptions):
             locals={},
             pipeline_class=mlir_compiler.get_compiler_class(targetoptions, backend_pass=Backend),
         )
+    return cres
+
+
+def compile_to_llvm_dialect(pyfunc, return_type, args, targetoptions):
+    cres = compile_host_mlir(pyfunc, return_type, args, targetoptions)
     return cres, lower_to_llvm_dialect(cres)
 
 
 def compile(pyfunc, return_type, args, targetoptions):
-    cres, module = compile_to_llvm_dialect(pyfunc, return_type, args, targetoptions)
-    engine = ExecutionEngine(
-        module, cres.signature, cres.metadata["host_symbol_name"], targetoptions
+    cres = compile_host_mlir(pyfunc, return_type, args, targetoptions)
+    signature = cres.signature
+    # A host type may be admitted for compilation without a native host ABI.
+    # Such specializations stop at host MLIR: inspectable, not yet callable.
+    executable = all(
+        extension.is_executable(typ) for typ in (*signature.args, signature.return_type)
+    )
+    module = lower_to_llvm_dialect(cres) if executable else None
+    engine = (
+        ExecutionEngine(module, signature, cres.metadata["host_symbol_name"], targetoptions)
+        if executable
+        else None
     )
     return HostCompileResult(
-        signature=cres.signature,
+        signature=signature,
         fndesc=cres.fndesc,
         mlir=get_mlir_module_str(cres.metadata),
-        llvm_mlir=str(module),
-        entry_point=engine.get_callable(),
+        llvm_mlir=str(module) if module is not None else None,
+        entry_point=engine.get_callable() if engine is not None else None,
         execution_engine=engine,
         metadata=cres.metadata,
     )
