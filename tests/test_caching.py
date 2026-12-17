@@ -3,14 +3,19 @@
 
 """Tests for numba_cuda_mlir caching infrastructure."""
 
-import tempfile
+import ntpath
 import os
+import re
+import sys
+import tempfile
 import pytest
 import numpy as np
 from pathlib import Path
 
 from numba_cuda_mlir import cuda
-from numba_cuda_mlir.caching import MLIRCache, NullCache, CachedCompileResult
+from numba_cuda_mlir.caching import MLIRCache, MLIRCacheImpl, NullCache, CachedCompileResult
+from numba_cuda_mlir.numba_cuda.core import config
+from numba_cuda_mlir.numba_cuda.core.caching import IndexDataCacheFile, _CacheLocator
 from numba_cuda_mlir.tools import get_gpu_compute_capability, get_cuda_runtime_version
 
 
@@ -34,6 +39,128 @@ class TestCachingUtilities:
         assert cache.load_overload(None, None) is None
         cache.save_overload(None, None)  # Should not raise
         cache.flush()  # Should not raise
+
+
+def _make_cache_impl(disambiguator="105"):
+    class _StubLocator:
+        def get_disambiguator(self):
+            return disambiguator
+
+    impl = MLIRCacheImpl.__new__(MLIRCacheImpl)
+    impl._locator = _StubLocator()
+    return impl
+
+
+class TestCacheFilenameBounds:
+    """Verify cache filenames and temp paths stay bounded for Windows MAX_PATH."""
+
+    def test_long_fullname_stays_within_windows_max_path(self):
+        win_max_path = 259
+        win_cache_dir = (
+            r"C:\Users\erisuser\AppData\Local\Temp\pytest-of-erisuser"
+            r"\pytest-395\test_runtime_shared_requires_l0"
+        )
+        subpath = "tests_" + "a" * 40
+        impl = _make_cache_impl("105")
+        py_suffix = f"-105.py{sys.version_info[0]}{sys.version_info[1]}"
+
+        long_fullnames = [
+            "test_dynamic_shared_memory."
+            "test_runtime_shared_requires_launch_budget_after_disk_cache.<locals>.kernel",
+            "extremely_long_module_name." + "nested_scope." * 20 + "<locals>.kernel",
+        ]
+
+        for fullname in long_fullnames:
+            base = impl.get_filename_base(fullname, "")
+            assert base.endswith(py_suffix)
+            prefix = base[: -len(py_suffix)]
+            assert len(prefix) == 48
+            assert "<" not in prefix and ">" not in prefix
+            expected_head = fullname.replace("<", "").replace(">", "")[:31]
+            assert re.fullmatch(re.escape(expected_head) + r"_[0-9a-f]{16}", prefix)
+
+            nbi_path = ntpath.join(win_cache_dir, subpath, f"{base}.nbi")
+            nbc_path = ntpath.join(win_cache_dir, subpath, f"{base}.1.nbc")
+            tmp_file = ntpath.join(win_cache_dir, subpath, f".tmp.{'0' * 16}")
+            assert len(nbi_path) < win_max_path, f"nbi path too long ({len(nbi_path)}): {nbi_path}"
+            assert len(nbc_path) < win_max_path, f"nbc path too long ({len(nbc_path)}): {nbc_path}"
+            assert len(tmp_file) < win_max_path, f"tmp path too long ({len(tmp_file)}): {tmp_file}"
+
+    def test_long_fullnames_do_not_collide(self):
+        impl = _make_cache_impl("42")
+        shared_prefix = "my_very_long_module_name.my_very_long_outer_function_name"
+
+        base_a = impl.get_filename_base(f"{shared_prefix}.<locals>.kernel_alpha", "")
+        base_b = impl.get_filename_base(f"{shared_prefix}.<locals>.kernel_beta", "")
+        assert base_a != base_b
+
+        with_angles = impl.get_filename_base(f"{shared_prefix}.<locals>.kernel", "")
+        without_angles = impl.get_filename_base(f"{shared_prefix}.locals.kernel", "")
+        assert with_angles != without_angles
+
+    def test_short_fullnames_preserved_verbatim(self):
+        impl = _make_cache_impl("105")
+        py_suffix = f"-105.py{sys.version_info[0]}{sys.version_info[1]}"
+
+        for fullname in [
+            "mod.fn",
+            "test_kernel_nocache.add_kernel_nocache",
+            "a" * 48,
+        ]:
+            assert impl.get_filename_base(fullname, "") == f"{fullname}{py_suffix}"
+
+        over_limit = "a" * 49
+        over_base = impl.get_filename_base(over_limit, "")
+        over_prefix = over_base[: -len(py_suffix)]
+        assert len(over_prefix) == 48
+        assert re.fullmatch(r"a{31}_[0-9a-f]{16}", over_prefix)
+
+    def test_open_for_write_uses_short_same_dir_temp_file(self, tmp_path):
+        cache_file = IndexDataCacheFile(str(tmp_path), "x" * 60, (0, 0))
+        target = tmp_path / ("target_" + "x" * 80 + ".nbi")
+
+        with cache_file._open_for_write(str(target)) as f:
+            tmp_file = Path(f.name)
+            assert tmp_file.parent == tmp_path
+            assert len(tmp_file.name) == 21
+            assert re.fullmatch(r"\.tmp\.[0-9a-f]{16}", tmp_file.name)
+            f.write(b"cache-bytes")
+
+        assert target.read_bytes() == b"cache-bytes"
+        assert list(tmp_path.glob(".tmp.*")) == []
+
+        failed_tmp = None
+        with pytest.raises(RuntimeError, match="write failed"):
+            with cache_file._open_for_write(str(target)) as f:
+                failed_tmp = Path(f.name)
+                f.write(b"partial")
+                raise RuntimeError("write failed")
+
+        assert failed_tmp is not None and not failed_tmp.exists()
+        assert target.read_bytes() == b"cache-bytes"
+
+    def test_suitable_cache_subpath_caps_long_parentdir(self, tmp_path):
+        short_subpath = _CacheLocator.get_suitable_cache_subpath(
+            str(tmp_path / "tests" / "test_mod.py")
+        )
+        assert re.fullmatch(r"tests_[0-9a-f]{40}", short_subpath)
+
+        exact_32 = "d" * 32
+        exact_subpath = _CacheLocator.get_suitable_cache_subpath(
+            str(tmp_path / exact_32 / "mod.py")
+        )
+        assert re.fullmatch(re.escape(exact_32) + r"_[0-9a-f]{40}", exact_subpath)
+
+        long_dir_a = "very_long_package_directory_name_exceeding_thirty_two_chars_alpha"
+        long_dir_b = "very_long_package_directory_name_exceeding_thirty_two_chars_beta"
+        sub_a = _CacheLocator.get_suitable_cache_subpath(str(tmp_path / long_dir_a / "mod.py"))
+        sub_b = _CacheLocator.get_suitable_cache_subpath(str(tmp_path / long_dir_b / "mod.py"))
+
+        assert len(sub_a) == 32 + 1 + 40
+        assert len(sub_b) == 32 + 1 + 40
+        assert sub_a.startswith(long_dir_a[:32] + "_")
+        assert sub_b.startswith(long_dir_b[:32] + "_")
+        assert sub_a != sub_b
 
 
 class TestCachingIntegration:
@@ -461,3 +588,44 @@ def f(x, y, out):
             sys.path.remove(str(tmp_path))
             if "recompile_module" in sys.modules:
                 del sys.modules["recompile_module"]
+
+    def test_long_nested_kernel_name_disk_cache_save_and_reload(self, monkeypatch, tmp_path):
+        """Test disk cache save and reload for a deeply nested long-named kernel."""
+        monkeypatch.setattr(config, "CACHE_DIR", str(tmp_path))
+
+        def outer_scope_with_a_very_long_function_name_for_cache_bounds():
+            def inner_scope_with_nested_locals_for_cache_filename_bounds():
+                def kernel_with_long_qualified_name(arr):
+                    i = cuda.grid(1)
+                    if i < arr.shape[0]:
+                        arr[i] = arr[i] + 7
+
+                return kernel_with_long_qualified_name
+
+            return inner_scope_with_nested_locals_for_cache_filename_bounds()
+
+        fn = outer_scope_with_a_very_long_function_name_for_cache_bounds()
+
+        first = cuda.jit(cache=True)(fn)
+        arr1 = cuda.to_device(np.array([0, 1, 2, 3], dtype=np.int32))
+        first[1, 4](arr1)
+        np.testing.assert_array_equal(arr1.copy_to_host(), [7, 8, 9, 10])
+        assert sum(first.stats.cache_misses.values()) == 1
+
+        cache_dir = Path(first.stats.cache_path)
+        nbi_files = list(cache_dir.glob("*.nbi"))
+        nbc_files = list(cache_dir.glob("*.nbc"))
+        assert len(nbi_files) == 1
+        assert len(nbc_files) == 1
+        assert list(cache_dir.glob("*.tmp.*")) == []
+        assert list(cache_dir.glob(".tmp.*")) == []
+
+        prefix = first._cache._impl.filename_base.rsplit("-", 1)[0]
+        assert len(prefix) == 48
+
+        second = cuda.jit(cache=True)(fn)
+        arr2 = cuda.to_device(np.array([10, 11, 12, 13], dtype=np.int32))
+        second[1, 4](arr2)
+        np.testing.assert_array_equal(arr2.copy_to_host(), [17, 18, 19, 20])
+        assert sum(second.stats.cache_hits.values()) == 1
+        assert sum(second.stats.cache_misses.values()) == 0

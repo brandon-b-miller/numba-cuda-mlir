@@ -201,8 +201,10 @@ class IndexDataCacheFile:
         Open *filepath* for writing in a race condition-free way (hopefully).
         uuid4 is used to try and avoid name collisions on a shared filesystem.
         """
-        uid = uuid.uuid4().hex[:16]  # avoid long paths
-        tmpname = "%s.tmp.%s" % (filepath, uid)
+        uid = uuid.uuid4().hex[:16]
+        # Keep the temporary name short and in the same directory so atomic
+        # os.replace works without exceeding Windows MAX_PATH.
+        tmpname = os.path.join(os.path.dirname(filepath), f".tmp.{uid}")
         try:
             with open(tmpname, "wb") as f:
                 yield f
@@ -387,6 +389,8 @@ class _CacheLocator(metaclass=ABCMeta):
         """
         raise NotImplementedError
 
+    _MAX_SUBPATH_PARENT_LEN = 32
+
     @classmethod
     def get_suitable_cache_subpath(cls, py_file):
         """Given the Python file path, compute a suitable path inside the
@@ -398,6 +402,8 @@ class _CacheLocator(metaclass=ABCMeta):
         path = os.path.abspath(py_file)
         subpath = os.path.dirname(path)
         parentdir = os.path.split(subpath)[-1]
+        if len(parentdir) > cls._MAX_SUBPATH_PARENT_LEN:
+            parentdir = parentdir[: cls._MAX_SUBPATH_PARENT_LEN]
         # Use SHA1 to reduce path length.
         # Note: windows doesn't like long path.
         hashed = hashlib.sha1(subpath.encode()).hexdigest()
@@ -646,10 +652,21 @@ class CacheImpl(metaclass=ABCMeta):
         abiflags = getattr(sys, "abiflags", "")
         self._filename_base = self.get_filename_base(fullname, abiflags)
 
+    _MAX_FULLNAME_LEN = 48
+    _FULLNAME_HASH_LEN = 16
+
     def get_filename_base(self, fullname, abiflags):
         # '<' and '>' can appear in the qualname (e.g. '<locals>') but
         # are forbidden in Windows filenames
         fixed_fullname = fullname.replace("<", "").replace(">", "")
+        if len(fixed_fullname) > self._MAX_FULLNAME_LEN:
+            # Hash the original fullname before '<'/'>' stripping so names
+            # differing only in angle brackets cannot collide.
+            digest = hashlib.sha256(fullname.encode("utf-8")).hexdigest()[
+                : self._FULLNAME_HASH_LEN
+            ]
+            prefix_len = self._MAX_FULLNAME_LEN - self._FULLNAME_HASH_LEN - 1
+            fixed_fullname = "%s_%s" % (fixed_fullname[:prefix_len], digest)
         fmt = "%s-%s.py%d%d%s"
         return fmt % (
             fixed_fullname,
