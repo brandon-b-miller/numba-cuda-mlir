@@ -1649,32 +1649,41 @@ class RangeObject:
         stop_val = convert(stop, element_type, signed=True)
         step_val = convert(step, element_type, signed=True)
 
-        # Endpoint distance can occupy all 64 bits, even for signed inputs.
-        # Compare endpoints before subtraction and divide unsigned magnitudes;
-        # (distance - 1) / stride + 1 avoids overflowing a ceiling numerator.
+        # Divide unsigned magnitudes via (distance - 1) / stride + 1 to avoid
+        # overflowing a ceiling numerator or signed division (INT64_MIN / -1).
         i64 = T.i64()
         start_i64 = convert(start_val, i64, signed=signed)
         stop_i64 = convert(stop_val, i64, signed=signed)
         step_i64 = convert(step_val, i64, signed=signed)
         zero_i64 = arith.constant(i64, 0)
         one_i64 = arith.constant(i64, 1)
-        predicate = arith.CmpIPredicate.slt if signed else arith.CmpIPredicate.ult
-        step_positive = (
-            arith.cmpi(arith.CmpIPredicate.sgt, step_i64, zero_i64)
-            if signed
-            else arith.cmpi(arith.CmpIPredicate.ne, step_i64, zero_i64)
-        )
-        nonempty = arith.select(
-            step_positive,
-            arith.cmpi(predicate, start_i64, stop_i64),
-            arith.cmpi(predicate, stop_i64, start_i64),
-        )
-        nonempty = arith.andi(nonempty, arith.cmpi(arith.CmpIPredicate.ne, step_i64, zero_i64))
-        distance = arith.select(
-            step_positive,
-            arith.subi(stop_i64, start_i64),
-            arith.subi(start_i64, stop_i64),
-        )
+        step_positive = arith.cmpi(arith.CmpIPredicate.sgt, step_i64, zero_i64)
+        if signed:
+            # Signed endpoint distance can span all 64 bits; compare endpoints
+            # before subtraction.
+            nonempty = arith.select(
+                step_positive,
+                arith.cmpi(arith.CmpIPredicate.slt, start_i64, stop_i64),
+                arith.cmpi(arith.CmpIPredicate.slt, stop_i64, start_i64),
+            )
+            nonempty = arith.andi(nonempty, arith.cmpi(arith.CmpIPredicate.ne, step_i64, zero_i64))
+            distance = arith.select(
+                step_positive,
+                arith.subi(stop_i64, start_i64),
+                arith.subi(start_i64, stop_i64),
+            )
+        else:
+            # Unsigned 64-bit ranges evaluate stop - start and step as signed
+            # 64-bit integers to match Numba and numba-cuda range semantics.
+            diff = arith.subi(stop_i64, start_i64)
+            step_negative = arith.cmpi(arith.CmpIPredicate.slt, step_i64, zero_i64)
+            diff_positive = arith.cmpi(arith.CmpIPredicate.sgt, diff, zero_i64)
+            diff_negative = arith.cmpi(arith.CmpIPredicate.slt, diff, zero_i64)
+            nonempty = arith.ori(
+                arith.andi(step_positive, diff_positive),
+                arith.andi(step_negative, diff_negative),
+            )
+            distance = arith.select(step_positive, diff, arith.subi(zero_i64, diff))
         stride = arith.select(step_positive, step_i64, arith.subi(zero_i64, step_i64))
         # GPU error reporting continues after a zero step; never divide by zero.
         stride = arith.select(arith.cmpi(arith.CmpIPredicate.ne, stride, zero_i64), stride, one_i64)

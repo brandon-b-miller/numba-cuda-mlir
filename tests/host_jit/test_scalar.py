@@ -123,8 +123,11 @@ def test_float_inequality(dtype, a, b):
         (2**63 - 1, -(2**63), -(2**63)),
         (np.int8(-128), np.int8(127), np.int8(1)),
         (np.int8(127), np.int8(-128), np.int8(-1)),
-        (np.uint64(0), np.uint64(2**64 - 1), np.uint64(2**63)),
-        (np.uint64(2**64 - 1), np.uint64(0), np.uint64(1)),
+        (np.uint64(2**63 - 2), np.uint64(2**63 + 2), np.uint64(1)),
+        (np.uint64(2**64 - 5), np.uint64(2**64 - 1), np.uint64(1)),
+        (np.uint64(6), np.uint64(0), np.int64(-1)),
+        (np.uint64(0), np.uint64(10), np.int64(-1)),
+        (np.uint64(2**63 + 2), np.uint64(2**63 - 2), np.int64(-1)),
     ],
 )
 def test_range_iteration(args):
@@ -136,6 +139,145 @@ def test_range_iteration(args):
         return total
 
     assert count(*args) == len(range(*(int(value) for value in args)))
+
+
+@pytest.mark.parametrize(
+    "args,expected",
+    [
+        ((np.uint64(0), np.uint64(2**64 - 1), np.uint64(2**63)), 1),
+        ((np.uint64(2**64 - 1), np.uint64(0), np.uint64(1)), 1),
+        ((np.uint64(2**63), np.uint64(0), np.int64(-(2**63))), 1),
+    ],
+)
+def test_range_uint64_signed_diff_boundaries(args, expected):
+    @host_jit
+    def count(start, stop, step):
+        total = 0
+        for _ in range(start, stop, step):
+            total += 1
+            if total == 1000:
+                break
+        return total
+
+    assert count(*args) == expected
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.uint64])
+def test_range_unsigned_subtraction_underflow(dtype):
+    @host_jit
+    def count(x, y):
+        total = 0
+        for _ in range(x - y):
+            total += 1
+            if total == 1000:
+                break
+        return total
+
+    for x, y, expected in ((3, 5, 0), (0, 1, 0), (5, 5, 0), (5, 3, 2)):
+        assert count(dtype(x), dtype(y)) == expected
+
+
+@pytest.mark.parametrize(
+    "stop,limit,expected",
+    [
+        (np.uint64(2**63), 1000, 0),
+        (np.uint64(2**64 - 2), 1000, 0),
+        (np.uint64(2**64 - 1), 1000, 0),
+        (np.uint32(0xFFFFFFFF), 1000, 1000),
+        (np.uint32(2**31), 1000, 1000),
+        (np.uint16(65535), 70000, 65535),
+        (np.uint8(255), 1000, 255),
+    ],
+)
+def test_range_unsigned_single_arg(stop, limit, expected):
+    @host_jit
+    def count(n, cap):
+        total = 0
+        for _ in range(n):
+            total += 1
+            if total == cap:
+                break
+        return total
+
+    assert count(stop, limit) == expected
+
+
+@pytest.mark.parametrize(
+    "args,expected",
+    [
+        ((np.uint64(6), np.uint64(0), np.int64(-1)), [6, 5, 4, 3, 2, 1]),
+        ((np.uint64(6), np.uint64(0), np.int64(-2)), [6, 4, 2]),
+        ((np.uint64(6), np.uint64(0), np.int32(-1)), [6, 5, 4, 3, 2, 1]),
+        ((np.uint64(0), np.uint64(10), np.int64(-1)), []),
+        (
+            (np.uint64(2**63 + 2), np.uint64(2**63 - 2), np.int64(-1)),
+            [2**63 + 2, 2**63 + 1, 2**63, 2**63 - 1],
+        ),
+        (
+            (np.uint64(2**63 - 2), np.uint64(2**63 + 2), np.uint64(1)),
+            [2**63 - 2, 2**63 - 1, 2**63, 2**63 + 1],
+        ),
+        (
+            (np.uint64(2**64 - 5), np.uint64(2**64 - 1), np.uint64(1)),
+            [2**64 - 5, 2**64 - 4, 2**64 - 3, 2**64 - 2],
+        ),
+    ],
+)
+def test_range_uint64_values(args, expected):
+    @host_jit
+    def sequence_digest(start, stop, step):
+        acc = np.uint64(1)
+        count = 0
+        for value in range(start, stop, step):
+            acc = acc * np.uint64(131) + (value ^ np.uint64(count + 1))
+            count += 1
+            if count == 1000:
+                break
+        return acc
+
+    expected_acc = 1
+    mask = (1 << 64) - 1
+    for idx, value in enumerate(expected):
+        expected_acc = (expected_acc * 131 + (value ^ (idx + 1))) & mask
+    assert sequence_digest(*args) == expected_acc
+
+
+def test_range_uint64_literal_negative_step():
+    @host_jit
+    def sequence_digest(start, stop):
+        acc = np.uint64(1)
+        count = 0
+        for value in range(start, stop, -1):
+            acc = acc * np.uint64(131) + (value ^ np.uint64(count + 1))
+            count += 1
+            if count == 1000:
+                break
+        return acc
+
+    expected_acc = 1
+    mask = (1 << 64) - 1
+    for idx, value in enumerate([6, 5, 4, 3, 2, 1]):
+        expected_acc = (expected_acc * 131 + (value ^ (idx + 1))) & mask
+    assert sequence_digest(np.uint64(6), np.uint64(0)) == expected_acc
+
+
+def test_range_uint64_min_signed_diff_neg_one_step():
+    @host_jit
+    def sequence_digest(start, stop, step):
+        acc = np.uint64(1)
+        count = 0
+        for value in range(start, stop, step):
+            acc = acc * np.uint64(131) + (value ^ np.uint64(count + 1))
+            count += 1
+            if count == 5:
+                break
+        return acc
+
+    expected_acc = 1
+    mask = (1 << 64) - 1
+    for idx in range(5):
+        expected_acc = (expected_acc * 131 + ((2**63 - idx) ^ (idx + 1))) & mask
+    assert sequence_digest(np.uint64(2**63), np.uint64(0), np.int64(-1)) == expected_acc
 
 
 def test_range_values_and_errors():
