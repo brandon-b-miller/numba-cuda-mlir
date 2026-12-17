@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
+import warnings
+
 import numpy as np
 import pytest
 
 from numba_cuda_mlir import cuda
-import logging
 
 CASES = (
     np.float64([1.0, 2.0, 0.0, -0.0, 1.0, -1.5]),
@@ -54,11 +56,13 @@ def test_basic(func, case):
 )
 @pytest.mark.parametrize("case", CASES)
 def test_nan_reductions(func, case):
-    # Skip all-NaN case for nan* functions - edge case with different behavior
-    if np.all(np.isnan(case)) and func.__name__.startswith("nan"):
-        pytest.skip("All-NaN case not supported for nan* functions")
-
-    expected = func(case)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            category=RuntimeWarning,
+            message="(All-NaN slice encountered|Mean of empty slice)",
+        )
+        expected = func(case)
 
     @cuda.jit(opt_level=3, fastmath=True)
     def kernel(out, case):
@@ -69,6 +73,74 @@ def test_nan_reductions(func, case):
     kernel[1, 1](out, case)
     out = out.copy_to_host()
     assert close_or_both_nan(out, expected), f"{func.__name__}({case}) = {out} != {expected}"
+
+
+@pytest.mark.parametrize("func", [np.nanmin, np.nanmax])
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+@pytest.mark.parametrize("shape", [(4,), (2, 3)])
+@pytest.mark.parametrize("fastmath", [False, True])
+def test_nanminmax_all_nan(func, dtype, shape, fastmath):
+    case = np.full(shape, np.nan, dtype=dtype)
+
+    @cuda.jit(fastmath=fastmath)
+    def kernel(out, arr):
+        out[0] = func(arr)
+
+    out = cuda.to_device(np.zeros(1, dtype=dtype))
+    kernel[1, 1](out, cuda.to_device(case))
+    got = out.copy_to_host()[0]
+    assert np.isnan(got), (
+        f"{func.__name__}(all-NaN {dtype.__name__} {shape}, fastmath={fastmath}) = {got}"
+    )
+
+
+@pytest.mark.parametrize("func", [np.nanmin, np.nanmax])
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+@pytest.mark.parametrize("fastmath", [False, True])
+def test_nanminmax_special_values(func, dtype, fastmath):
+    cases = (
+        [-np.inf, np.nan],
+        [np.nan, -np.inf],
+        [np.inf, np.nan],
+        [np.nan, np.inf],
+        [-0.0, np.nan],
+        [+0.0, np.nan],
+        [np.nan, 3.0, np.nan, 7.0],
+    )
+
+    @cuda.jit(fastmath=fastmath)
+    def kernel(out, arr):
+        out[0] = func(arr)
+
+    out = cuda.to_device(np.zeros(1, dtype=dtype))
+    for values in cases:
+        arr = np.array(values, dtype=dtype)
+        expected = func(arr)
+        kernel[1, 1](out, cuda.to_device(arr))
+        got = out.copy_to_host()[0]
+        assert got == expected, (
+            f"{func.__name__}({values}, {dtype.__name__}, fastmath={fastmath}) = {got} != {expected}"
+        )
+        assert np.signbit(got) == np.signbit(expected), (
+            f"{func.__name__}({values}, {dtype.__name__}, fastmath={fastmath}) sign mismatch: "
+            f"got {got} (signbit={np.signbit(got)}) != expected {expected} "
+            f"(signbit={np.signbit(expected)})"
+        )
+
+
+@pytest.mark.parametrize("func", [np.nanmin, np.nanmax])
+@pytest.mark.parametrize("values", [[0, 2**64 - 1], [3, 1, 7, 2]])
+def test_nanminmax_uint64(func, values):
+    case = np.array(values, dtype=np.uint64)
+    expected = func(case)
+
+    @cuda.jit
+    def kernel(out, arr):
+        out[0] = func(arr)
+
+    out = cuda.to_device(np.zeros(1, dtype=np.uint64))
+    kernel[1, 1](out, cuda.to_device(case))
+    assert out.copy_to_host()[0] == expected
 
 
 @pytest.mark.parametrize("func", [np.argmin, np.argmax])

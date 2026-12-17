@@ -212,7 +212,6 @@ class TestArrayReductions(NumbaCUDATestCase):
         kernel[1, 1](out)
         self.assertPreciseEqual(expected, out.copy_to_host())
 
-    @pytest.mark.xfail(True, reason="Incorrect output")
     def test_nanmin_basic(self):
         arrays = (
             np.float64([1.0, 2.0, 0.0, -0.0, 1.0, -1.5]),
@@ -239,7 +238,6 @@ class TestArrayReductions(NumbaCUDATestCase):
         kernel[1, 1](out)
         self.assertPreciseEqual(expected, out.copy_to_host())
 
-    @pytest.mark.xfail(True, reason="Incorrect output")
     def test_nanmax_basic(self):
         arrays = (
             np.float64([1.0, 2.0, 0.0, -0.0, 1.0, -1.5]),

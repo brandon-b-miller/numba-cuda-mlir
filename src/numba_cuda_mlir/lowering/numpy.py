@@ -2150,17 +2150,23 @@ def lower_array_prod_getattr(
 def np_nanmin_cg(builder, target, args, kwargs):
     """
     Find minimum over all dimensions, ignoring NaN values.
-    Uses fminimum which propagates non-NaN values over NaN.
+    Uses arith.minnumf, which returns the non-NaN operand when one operand is NaN
+    and NaN when both operands are NaN.
     """
 
     def nanmin_init_value(element_type):
         if isinstance(element_type, types.Float):
-            return float("inf")
+            # NaN is the identity element of arith.minnumf: minnumf(NaN, x) == x
+            # for every non-NaN x (including +/-inf and +/-0.0), and NaN when all
+            # elements are NaN.
+            return float("nan")
         elif isinstance(element_type, types.Integer):
             if element_type.signed:
                 return 2 ** (element_type.bitwidth - 1) - 1
             else:
-                return 2**element_type.bitwidth - 1
+                # Two's complement all-1s represents the unsigned maximum for all
+                # bitwidths (uint8..uint64) without overflowing signed int64_t.
+                return -1
         else:
             raise ValueError(f"Unsupported type for np.nanmin: {element_type}")
 
@@ -2185,12 +2191,16 @@ def np_nanmin_cg(builder, target, args, kwargs):
 def np_nanmax_cg(builder, target, args, kwargs):
     """
     Find maximum over all dimensions, ignoring NaN values.
-    Uses fmaximum which propagates non-NaN values over NaN.
+    Uses arith.maxnumf, which returns the non-NaN operand when one operand is NaN
+    and NaN when both operands are NaN.
     """
 
     def nanmax_init_value(element_type):
         if isinstance(element_type, types.Float):
-            return float("-inf")
+            # NaN is the identity element of arith.maxnumf: maxnumf(NaN, x) == x
+            # for every non-NaN x (including +/-inf and +/-0.0), and NaN when all
+            # elements are NaN.
+            return float("nan")
         elif isinstance(element_type, types.Integer):
             if element_type.signed:
                 return -(2 ** (element_type.bitwidth - 1))
